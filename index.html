@@ -123,7 +123,7 @@
           <svg viewBox="0 0 24 24" class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M17.7 7.8A7.1 7.1 0 1 0 17.7 16.2"/><path d="M10.2 8.9v6.2l5.2-3.1z" fill="currentColor" stroke="none"/></svg>
         </span>
         <span class="font-display font-bold text-lg tracking-tight">Catan Music</span>
-        <span class="ml-auto rounded-full border border-line px-2 py-0.5 text-[10px] font-bold text-muted" title="Versión del reproductor">v27</span>
+        <span class="ml-auto rounded-full border border-line px-2 py-0.5 text-[10px] font-bold text-muted" title="Versión del reproductor">v28</span>
       </a>
       <nav class="px-3 space-y-1" aria-label="Principal">
         <a href="#/" data-nav="home" class="nav-link flex items-center gap-3 px-3 h-11 rounded-lg text-muted hover:text-white font-semibold text-sm transition-colors"><i data-icon="home"></i>Inicio</a>
@@ -2214,7 +2214,7 @@ function viewHome() {
   SHELVES.forEach((s, i) => sections.push(`${sectionTitle(s.title, '#/search/' + encodeURIComponent(s.q))}<div id="shelf-${i}">${shelfBody(s)}</div>`));
   return `<h1 class="sr-only">Inicio</h1>
   ${sections.map((html, i) => `<section class="${i ? 'mt-10' : ''}">${html}</section>`).join('')}
-  <p class="mt-10 text-xs text-zinc-500">Catan Music v27 · Internet Archive, tu propia música, tus emisoras y SoundCloud · <button type="button" data-act="download-app" class="underline hover:text-white">Descargar index.html</button> · <button type="button" data-act="diag" class="underline hover:text-white">Diagnóstico</button></p>`;
+  <p class="mt-10 text-xs text-zinc-500">Catan Music v28 · Internet Archive, tu propia música, tus emisoras y SoundCloud · <button type="button" data-act="download-app" class="underline hover:text-white">Descargar index.html</button> · <button type="button" data-act="diag" class="underline hover:text-white">Diagnóstico</button></p>`;
 }
 let shelvesRequested = false;
 function loadShelves() {
@@ -3783,10 +3783,29 @@ function scMount(url) {
 let scPreloadStarted = false;
 // Al entrar en la sección se cargan ya el script y el reproductor de SoundCloud, para que el primer clic suene
 // enseguida en lugar de esperar a que se descarguen.
+// Se adelanta la conexión (DNS + TLS) a los servidores de SoundCloud antes de que haga falta: para cuando se
+// pulse play, esa parte ya está hecha y solo queda esperar a la propia canción.
+function scWarmNetwork() {
+  if (scWarmNetwork.done) return;
+  scWarmNetwork.done = true;
+  ['https://w.soundcloud.com', 'https://api-v2.soundcloud.com', 'https://api-widget.soundcloud.com', 'https://a-v2.sndcdn.com', 'https://i1.sndcdn.com'].forEach(href => {
+    const link = document.createElement('link');
+    link.rel = 'preconnect'; link.href = href; link.crossOrigin = 'anonymous';
+    document.head.appendChild(link);
+  });
+}
 function scPreload() {
+  scWarmNetwork();
   if (scPreloadStarted || sc.widget) return;
   scPreloadStarted = true;
   scLoadApi().then(() => { if (!sc.widget) scMount(''); }).catch(() => { scPreloadStarted = false; });
+}
+// Dirección cargada en el reproductor (en silencio) a la espera de que se pulse play: si coincide con lo que se
+// pulsa, suena al instante en vez de esperar a que SoundCloud mande la canción.
+function scPrefetch(url) {
+  if (!url || sc.active || sc.prefetched === url || !sc.widget || !sc.ready) return;
+  sc.prefetched = url;
+  try { sc.widget.load(url, Object.assign(scOptions(), { show_artwork: false, show_user: false, auto_play: false })); } catch { /* sin conexión */ }
 }
 async function scPlayItem(it) {
   if (!it) return;
@@ -3930,9 +3949,7 @@ async function scSearch(q) {
     scSearchCache.set(key, { tracks: scS.tracks, users: scS.users });
     if (scSearchCache.size > 20) scSearchCache.delete(scSearchCache.keys().next().value);
     scS.loading = false;
-    if (sc.widget && sc.ready && scS.tracks[0] && !sc.active) {       // el primer resultado ya cargado: suena al instante
-      try { sc.prefetched = scS.tracks[0].url; sc.widget.load(sc.prefetched, Object.assign(scOptions(), { auto_play: false, callback: () => { if (!sc.active) { sc.meta = null; sc.dur = 0; } } })); } catch { /* sin conexión */ }
-    }
+    if (scS.tracks[0]) scPrefetch(scS.tracks[0].url);       // el primer resultado ya se deja preparado
   } catch {
     if (seq !== scS.seq) return;
     Object.assign(scS, { loading: false, error: true });
@@ -3961,7 +3978,7 @@ function scSaveSearch(it) {
 const scRoundBtn = (act, i, ic, label, main) => `<button type="button" data-act="${act}" data-id="${i}" aria-label="${esc(label)}" title="${esc(label)}" class="grid h-9 w-9 shrink-0 place-items-center rounded-full ${main ? 'bg-accent text-ink shadow-lg shadow-black/40 hover:scale-105 active:scale-95' : 'text-muted hover:bg-white/10 hover:text-white'} transition-transform">${icon(ic, 16)}</button>`;
 function scResultRow(t, i, list) {
   const cur = sc.active && sc.item && sc.item.url === t.url;
-  return `<li class="track ${cur ? 'is-current' : ''} flex items-center gap-3 rounded-lg px-2 sm:px-3 py-1.5 hover:bg-white/[0.06]">
+  return `<li class="track ${cur ? 'is-current' : ''} flex items-center gap-3 rounded-lg px-2 sm:px-3 py-1.5 hover:bg-white/[0.06]" data-sc-url="${esc(t.url)}">
     <img src="${esc(t.thumb || PLACEHOLDER)}" alt="" loading="lazy" class="h-10 w-10 shrink-0 rounded object-cover bg-raised">
     <span class="min-w-0 flex-1"><span class="block truncate text-[15px] font-medium">${esc(t.title)}</span><span class="block truncate text-sm text-muted">${esc(t.author || 'SoundCloud')}${t.playable ? '' : ' · no disponible'}</span></span>
     ${scRoundBtn(list + '-save', i, 'plus', 'Guardar en mi lista de SoundCloud')}
@@ -3970,7 +3987,7 @@ function scResultRow(t, i, list) {
   </li>`;
 }
 function scArtistRow(u, i) {
-  return `<li class="flex items-center gap-3 rounded-lg px-2 sm:px-3 py-1.5 hover:bg-white/[0.06]">
+  return `<li class="flex items-center gap-3 rounded-lg px-2 sm:px-3 py-1.5 hover:bg-white/[0.06]" data-sc-url="${esc(u.url)}">
     <button type="button" data-act="sc-artist-open" data-id="${i}" class="flex min-w-0 flex-1 items-center gap-3 text-left" aria-label="Ver las canciones de ${esc(u.title)}">
       <img src="${esc(u.thumb || PLACEHOLDER)}" alt="" loading="lazy" class="h-10 w-10 shrink-0 rounded-full object-cover bg-raised">
       <span class="min-w-0 flex-1"><span class="block truncate text-[15px] font-medium">${esc(u.title)}</span><span class="block truncate text-sm text-muted">${plural(u.tracks, 'canción', 'canciones')}</span></span>
@@ -4046,6 +4063,11 @@ function viewSoundCloud() {
   return head + list;
 }
 function setupSoundCloudUi() {
+  // Se deja preparada la canción que se roza con el ratón o el dedo, por si se pulsa play justo después.
+  document.addEventListener('pointerenter', e => {
+    const row = e.target.closest && e.target.closest('[data-sc-url]');
+    if (row) scPrefetch(row.dataset.scUrl);
+  }, true);
   // Dentro de una vista previa el sonido de SoundCloud no puede arrancar: se ofrece abrirla en una pestaña normal.
   if (embedded) $('.js-open-tab').innerHTML = ` · <a class="underline hover:text-white" href="${esc(location.href)}" target="_blank" rel="noopener" title="SoundCloud suena en una pestaña normal; dentro de una vista previa no puede arrancar">Abrir en una pestaña nueva</a>`;
   document.addEventListener('input', e => {
@@ -4266,7 +4288,7 @@ function diagText() {
   if (diag.rate && diag.need && step && step.kind === 'mse') pace = `Llega a ${kb(diag.rate)}; la canción necesita ${kb(diag.need)} → ${diag.rate >= diag.need * 1.3 ? 'va sobrada' : diag.rate >= diag.need ? 'va justa' : 'NO alcanza'}`;
   else if (diag.ratio !== null) pace = `Ritmo de llegada: ×${diag.ratio.toFixed(2)} (por debajo de 1 no alcanza)`;
   return [
-    `Catan Music v27 · ${new Date().toLocaleString()}`,
+    `Catan Music v28 · ${new Date().toLocaleString()}`,
     `Navegador: ${browser} · pantalla ${window.innerWidth}×${window.innerHeight}`,
     `Página: ${location.protocol}//${location.host || '(archivo)'}${embedded ? ' (incrustada)' : ''} · guardado local: ${store.ok ? 'sí' : 'no'}`,
     `Conexión según el navegador: ${c ? [c.effectiveType, c.downlink ? c.downlink + ' Mbps' : '', c.rtt ? c.rtt + ' ms' : '', c.saveData ? 'ahorro de datos' : ''].filter(Boolean).join(' · ') : 'sin dato'}`,
@@ -4713,6 +4735,6 @@ libLoad().then(async () => {
 });
 })();
 </script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6b619d79ad0ab26',t:'MTc5NzUxMjMyMw=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6b619d79ad0ab26',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
-</body>
+<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6b62da20a29ab26',t:'MTc5NzUxMzEzNA=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6b62da20a29ab26',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>
