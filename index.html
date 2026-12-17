@@ -609,7 +609,7 @@ const state = {
   plan: [], attempt: 0, failed: new Set(), resumeAt: 0, savedPos: 0, stallNoted: false, loadToken: 0,
   fetching: false, compat: false, blobFails: 0, adopted: false, noSwap: false, status: null, lastSeekAt: 0,
   holding: false, holdTarget: 0, holdSince: 0, holdBase: 0, holdBest: 0, holdFails: 0, noHold: false,
-  startPos: 0, trackStalls: 0, everPlayed: false, meas: null, mse: null, localId: null, artistName: '', artistArchive: null
+  startPos: 0, trackStalls: 0, everPlayed: false, meas: null, mse: null, localId: null, artistName: '', artistArchive: null, libTab: 'all'
 };
 // Calidad de sonido. Por defecto siempre suena el MP3 original; la versión ligera (peor sonido, menos
 // datos) solo se usa si el usuario la elige. `slow` recuerda, durante la sesión, si la conexión va justa.
@@ -2728,10 +2728,23 @@ function knownArtists() {
   for (const a of lib.albums) for (const t of libTracks(a.id)) {
     const name = mainArtist(t.artist || a.artist), k = normText(name);
     if (!k || NO_ARTIST.has(k)) continue;
-    if (!map.has(k)) map.set(k, { name, count: 0 });
-    map.get(k).count++;
+    if (!map.has(k)) map.set(k, { name, count: 0, cover: '' });
+    const info = map.get(k);
+    info.count++;
+    if (!info.cover && lib.covers.get(a.id)) info.cover = lib.covers.get(a.id);
   }
   return map;
+}
+// Un álbum de verdad tiene 2 o más canciones; con una sola, es un sencillo.
+const libKind = a => libTracks(a.id).length >= 2 ? 'album' : 'single';
+function artistCard(info) {
+  return `<a href="#/artist/${encodeURIComponent(info.name)}" class="group block min-w-0 text-center">
+    <div class="mx-auto aspect-square w-full overflow-hidden rounded-full bg-raised ring-1 ring-white/5">
+      <img src="${esc(info.cover || PLACEHOLDER)}" alt="" loading="lazy" class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105">
+    </div>
+    <h3 class="mt-2.5 truncate text-sm font-semibold" title="${esc(info.name)}">${esc(info.name)}</h3>
+    <p class="truncate text-xs text-muted">Artista · ${plural(info.count, 'canción', 'canciones')}</p>
+  </a>`;
 }
 // Saca artista y título del nombre de un archivo suelto: «un poco de ruido - tu amor.mp3», o, sin guion,
 // cuando el nombre contiene a un artista que ya se conoce («sebastian mendoza amor de madrugada.mp3»).
@@ -2766,7 +2779,9 @@ function artistTracks(name) {
 }
 function viewArtist() {
   const name = state.artistName, tracks = artistTracks(name), n = normText(name);
-  const albums = lib.albums.filter(a => (' ' + normText(a.artist) + ' ').includes(' ' + n + ' ') || normText(a.title) === n);
+  const localAlbums = lib.albums.filter(a => (' ' + normText(a.artist) + ' ').includes(' ' + n + ' ') || normText(a.title) === n);
+  const albums = localAlbums.filter(a => libKind(a) === 'album');
+  const singles = localAlbums.filter(a => libKind(a) === 'single');
   const ar = state.artistArchive;
   const archive = !ar || ar.name !== name || ar.docs === null
     ? `<div class="shelf">${cardSkeletons(6)}</div>`
@@ -2781,9 +2796,9 @@ function viewArtist() {
       <button type="button" data-act="artist-play" class="grid h-14 w-14 place-items-center rounded-full bg-accent text-ink shadow-lg shadow-accent/20 transition-transform hover:scale-105 active:scale-95" aria-label="Reproducir todo">${icon('play', 24)}</button>
       ${pillBtn('artist-shuffle', icon('shuffle', 16) + '<span>Aleatorio</span>')}
     </div>
-    <ol class="mt-5 -mx-2 sm:mx-0">${tracks.map((t, i) => trackRow(t, i, 'artist', { thumb: true })).join('')}</ol>`
-    : (lib.ready ? '<p class="mt-5 max-w-xl text-sm text-muted">Todavía no tienes temas suyos en «Mi música». Al subir canciones con su nombre en la etiqueta o en el nombre del archivo, aparecerán aquí solas.</p>' : '')}
-  ${albums.length ? `<section class="mt-10">${sectionTitle('Sus álbumes en tu música')}<div class="shelf">${albums.map(localCard).join('')}</div></section>` : ''}
+    ` : (lib.ready ? '<p class="mt-5 max-w-xl text-sm text-muted">Todavía no tienes temas suyos en «Mi música». Al subir canciones con su nombre en la etiqueta o en el nombre del archivo, aparecerán aquí solas.</p>' : '')}
+  ${albums.length ? `<section class="mt-10">${sectionTitle('Álbumes')}<div class="shelf">${albums.map(localCard).join('')}</div></section>` : ''}
+  ${singles.length ? `<section class="mt-10">${sectionTitle('Sencillos y EPs')}<div class="shelf">${singles.map(localCard).join('')}</div></section>` : ''}
   <section class="mt-10">${sectionTitle('En Archive.org', '#/search/' + encodeURIComponent(name))}<div id="artist-archive">${archive}</div></section>`;
 }
 async function loadArtistArchive(name) {
@@ -2944,7 +2959,10 @@ async function importEntries(entries, intoAlbumId = null) {
           artist: tagArtist || folderArtist || (artists.value ? 'Varios artistas' : ''),
           year: (mostCommon(g.items.map(e => e.tags.year)).value.match(/\d{4}/) || [''])[0] || yearInName
         };
-        if (!album.title) { album.title = 'Álbum sin título'; unnamed = album.id; }
+        if (!album.title) {
+          if (rows.length === 1) album.title = rows[0].title || 'Sencillo';         // un solo tema: se llama como él
+          else { album.title = 'Álbum sin título'; unnamed = album.id; }
+        }
       }
       if (!album.cover) {
         const embedded = g.items.map(e => e.tags.picture).find(Boolean);
@@ -3499,13 +3517,19 @@ function viewLibrary() {
     <p class="mt-3 text-xs text-zinc-500">Las canciones se numeran y se nombran solas a partir de sus etiquetas o del nombre del archivo. En ordenador también puedes arrastrar aquí los archivos o la carpeta.</p>`;
   if (!lib.ready) return head + `<div class="cards mt-8">${cardSkeletons(6)}</div>`;
   if (!lib.albums.length) return head + emptyState('library', 'Todavía no has subido música', 'Sube una carpeta y se creará el álbum con sus canciones en orden, o elige canciones sueltas.');
+  const tabs = [['all', 'Todo'], ['album', 'Álbumes'], ['single', 'Sencillos'], ['artists', 'Artistas']];
+  const tab = state.libTab;
+  const artists = Array.from(knownArtists().values()).sort((x, y) => x.name.localeCompare(y.name, 'es'));
+  const albumsByKind = kind => lib.albums.filter(a => libKind(a) === kind);
+  let body;
+  if (tab === 'artists') body = artists.length ? `<div class="cards mt-5">${artists.map(artistCard).join('')}</div>` : '<p class="mt-5 text-sm text-muted">Todavía no hay artistas: aparecen solos en cuanto subes canciones suyas.</p>';
+  else {
+    const list = tab === 'all' ? lib.albums : albumsByKind(tab);
+    body = list.length ? `<div class="cards mt-5">${list.map(localCard).join('')}</div>` : `<p class="mt-5 text-sm text-muted">${tab === 'album' ? 'Todavía no tienes álbumes de 2 canciones o más.' : 'Todavía no tienes sencillos sueltos.'}</p>`;
+  }
   return head + `<p class="mt-8 text-sm text-muted">${plural(lib.albums.length, 'álbum', 'álbumes')} · ${plural(total, 'canción', 'canciones')} · ${(bytes / 1048576).toFixed(bytes > 104857600 ? 0 : 1)} MB</p>
-    <div class="cards mt-4">${lib.albums.map(localCard).join('')}</div>
-    ${(() => {
-      const artists = Array.from(knownArtists().values()).sort((x, y) => x.name.localeCompare(y.name, 'es'));
-      return artists.length ? `<h2 class="mt-10 font-display text-lg font-bold">Artistas</h2>
-        <div class="mt-3 flex flex-wrap gap-2">${artists.map(x => `<a href="#/artist/${encodeURIComponent(x.name)}" class="inline-flex h-10 items-center gap-2 rounded-full border border-line bg-panel px-4 text-sm font-semibold hover:border-accent hover:text-accent">${esc(x.name)} <span class="tnum text-xs font-medium text-muted">${x.count}</span></a>`).join('')}</div>` : '';
-    })()}`;
+    <div class="mt-4 flex gap-2 overflow-x-auto pb-1">${tabs.map(([id, label]) => `<button type="button" data-act="lib-tab" data-tab="${id}" aria-pressed="${tab === id}" class="shrink-0 rounded-full px-4 h-9 text-sm font-semibold transition-colors ${tab === id ? 'bg-accent text-ink' : 'border border-line bg-panel text-muted hover:text-white hover:border-white/30'}">${label}</button>`).join('')}</div>
+    ${body}`;
 }
 function viewLocalAlbum() {
   const a = libAlbum(state.localId);
@@ -4317,7 +4341,7 @@ function diagText() {
   if (diag.rate && diag.need && step && step.kind === 'mse') pace = `Llega a ${kb(diag.rate)}; la canción necesita ${kb(diag.need)} → ${diag.rate >= diag.need * 1.3 ? 'va sobrada' : diag.rate >= diag.need ? 'va justa' : 'NO alcanza'}`;
   else if (diag.ratio !== null) pace = `Ritmo de llegada: ×${diag.ratio.toFixed(2)} (por debajo de 1 no alcanza)`;
   return [
-    `Catan Music v34 · ${new Date().toLocaleString()}`,
+    `Catan Music v35 · ${new Date().toLocaleString()}`,
     `Navegador: ${browser} · pantalla ${window.innerWidth}×${window.innerHeight}`,
     `Página: ${location.protocol}//${location.host || '(archivo)'}${embedded ? ' (incrustada)' : ''} · guardado local: ${store.ok ? 'sí' : 'no'}`,
     `Conexión según el navegador: ${c ? [c.effectiveType, c.downlink ? c.downlink + ' Mbps' : '', c.rtt ? c.rtt + ' ms' : '', c.saveData ? 'ahorro de datos' : ''].filter(Boolean).join(' · ') : 'sin dato'}`,
@@ -4531,6 +4555,7 @@ document.addEventListener('click', e => {
     case 'download-app': if ($('#dlg').open) $('#dlg').close(); downloadSelf(); break;
     case 'artist-current': { const t = sc.active ? null : current(); if (t && !t.radio && isArtist(t.artist)) { closeNowPlaying(); go('#/artist/' + encodeURIComponent(mainArtist(t.artist))); } break; }
     case 'artist-play': { const list = artistTracks(state.artistName); if (list.length) playList(list, state.shuffle ? Math.floor(Math.random() * list.length) : 0); break; }
+    case 'lib-tab': state.libTab = el.dataset.tab; render(); break;
     case 'artist-shuffle': { const list = artistTracks(state.artistName); if (!list.length) break; state.shuffle = true; store.set('shuffle', true); updateModesUI(); playList(list, Math.floor(Math.random() * list.length)); break; }
     case 'radio-add': openRadioEditor(); break;
     case 'radio-edit': openRadioEditor(id); break;
@@ -4766,6 +4791,6 @@ libLoad().then(async () => {
 });
 })();
 </script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6b6c653eccbb3ff',t:'MTc5NzUxOTM4OA=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6b6c653eccbb3ff',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6b752c64f72b64d',t:'MTc5NzUyNTE0MQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6b752c64f72b64d',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
 </body>
 </html>
