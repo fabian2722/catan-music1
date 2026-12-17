@@ -123,7 +123,6 @@
           <svg viewBox="0 0 24 24" class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M17.7 7.8A7.1 7.1 0 1 0 17.7 16.2"/><path d="M10.2 8.9v6.2l5.2-3.1z" fill="currentColor" stroke="none"/></svg>
         </span>
         <span class="font-display font-bold text-lg tracking-tight">Catan Music</span>
-        <span class="ml-auto rounded-full border border-line px-2 py-0.5 text-[10px] font-bold text-muted" title="Versión del reproductor">v32</span>
       </a>
       <nav class="px-3 space-y-1" aria-label="Principal">
         <a href="#/" data-nav="home" class="nav-link flex items-center gap-3 px-3 h-11 rounded-lg text-muted hover:text-white font-semibold text-sm transition-colors"><i data-icon="home"></i>Inicio</a>
@@ -2107,9 +2106,9 @@ function albumCard(d) {
         <img src="${esc(coverKind(d) === 'img' ? API.cover(d.identifier) : PLACEHOLDER)}" data-id="${esc(d.identifier)}"${coverKind(d) === 'img' ? '' : ' data-art="?"'} alt="" loading="lazy" fetchpriority="low" decoding="async" class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105">
       </div>
       <h3 class="mt-2.5 truncate text-sm font-semibold" title="${esc(d.title)}">${esc(d.title)}</h3>
-      <p class="truncate text-sm text-muted">${esc(d.creator || 'Artista desconocido')}</p>
-      ${meta ? `<p class="mt-0.5 truncate text-xs text-zinc-500">${esc(meta)}</p>` : ''}
     </a>
+    <p class="truncate text-sm text-muted">${d.creator ? artistLink(d.creator) : 'Artista desconocido'}</p>
+    ${meta ? `<p class="mt-0.5 truncate text-xs text-zinc-500">${esc(meta)}</p>` : ''}
     <div class="pointer-events-none absolute inset-x-0 top-0 aspect-square">
       <button type="button" data-act="play-album" data-id="${esc(d.identifier)}" aria-label="Reproducir ${esc(d.title)}"
         class="card-play pointer-events-auto absolute bottom-2 right-2 grid h-11 w-11 place-items-center rounded-full bg-accent text-ink shadow-lg shadow-black/50 hover:scale-105 active:scale-95">${icon('play', 20)}</button>
@@ -2121,6 +2120,10 @@ function albumCard(d) {
 // icono de música. (La imagen se reduce con un servicio de imágenes público para no bajar la original.)
 function resolveCardArt() {
   const imgs = $$('#view img[data-art="?"]');
+  if (!imgs.length) return;
+  // Si una canción está cargando o le cuesta mantener el buffer, estas peticiones de fondo esperan: así no le
+  // quitan ancho de banda justo cuando más falta hace, que es una causa real de que la música se corte.
+  if (state.buffering || state.holding) { setTimeout(resolveCardArt, 2500); return; }
   const next = () => {
     const img = imgs.shift();
     if (!img) return;
@@ -2214,7 +2217,7 @@ function viewHome() {
   SHELVES.forEach((s, i) => sections.push(`${sectionTitle(s.title, '#/search/' + encodeURIComponent(s.q))}<div id="shelf-${i}">${shelfBody(s)}</div>`));
   return `<h1 class="sr-only">Inicio</h1>
   ${sections.map((html, i) => `<section class="${i ? 'mt-10' : ''}">${html}</section>`).join('')}
-  <p class="mt-10 text-xs text-zinc-500">Catan Music v32 · Internet Archive, tu propia música, tus emisoras y SoundCloud · <button type="button" data-act="download-app" class="underline hover:text-white">Descargar index.html</button> · <button type="button" data-act="diag" class="underline hover:text-white">Diagnóstico</button></p>`;
+  <p class="mt-10 text-xs text-zinc-500">Catan Music · Internet Archive, tu propia música, tus emisoras y SoundCloud · <button type="button" data-act="download-app" class="underline hover:text-white">Descargar index.html</button> · <button type="button" data-act="diag" class="underline hover:text-white">Diagnóstico</button></p>`;
 }
 let shelvesRequested = false;
 function loadShelves() {
@@ -2980,7 +2983,7 @@ async function importEntries(entries, intoAlbumId = null) {
   if (!added) { note.set('Ninguno de esos archivos se puede reproducir en este navegador.').error().close(6000); return; }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   note.progress(1).set(`${plural(added, 'canción añadida', 'canciones añadidas')}${created.length > 1 ? ' en ' + created.length + ' álbumes' : ' a «' + created[0].title + '»'}${skipped ? ' · ' + plural(skipped, 'archivo no compatible', 'archivos no compatibles') : ''}`).close(5000);
-  if (created.length === 1) go('#/local/' + created[0].id); else go('#/library');
+  if (created.length === 1) go(isArtist(created[0].artist) ? '#/artist/' + encodeURIComponent(mainArtist(created[0].artist)) : '#/local/' + created[0].id); else go('#/library');
   if (state.view === 'local' || state.view === 'library') render();
   if (unnamed && created.length === 1) openAlbumEditor(unnamed);
 }
@@ -4314,7 +4317,7 @@ function diagText() {
   if (diag.rate && diag.need && step && step.kind === 'mse') pace = `Llega a ${kb(diag.rate)}; la canción necesita ${kb(diag.need)} → ${diag.rate >= diag.need * 1.3 ? 'va sobrada' : diag.rate >= diag.need ? 'va justa' : 'NO alcanza'}`;
   else if (diag.ratio !== null) pace = `Ritmo de llegada: ×${diag.ratio.toFixed(2)} (por debajo de 1 no alcanza)`;
   return [
-    `Catan Music v32 · ${new Date().toLocaleString()}`,
+    `Catan Music v34 · ${new Date().toLocaleString()}`,
     `Navegador: ${browser} · pantalla ${window.innerWidth}×${window.innerHeight}`,
     `Página: ${location.protocol}//${location.host || '(archivo)'}${embedded ? ' (incrustada)' : ''} · guardado local: ${store.ok ? 'sí' : 'no'}`,
     `Conexión según el navegador: ${c ? [c.effectiveType, c.downlink ? c.downlink + ' Mbps' : '', c.rtt ? c.rtt + ' ms' : '', c.saveData ? 'ahorro de datos' : ''].filter(Boolean).join(' · ') : 'sin dato'}`,
@@ -4763,6 +4766,6 @@ libLoad().then(async () => {
 });
 })();
 </script>
-<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6b69e2cff605cf2',t:'MTc5NzUxNzc0NA=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6b69e2cff605cf2',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6b6c653eccbb3ff',t:'MTc5NzUxOTM4OA=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6b6c653eccbb3ff',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
+</body>
 </html>
