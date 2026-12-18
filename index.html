@@ -1953,6 +1953,44 @@ async function withCover(blob, t) {
   const header = new Uint8Array([0x49, 0x44, 0x33, ver, 0, 0, size >>> 21 & 127, size >>> 14 & 127, size >>> 7 & 127, size & 127]);
   return { blob: new Blob([header, old, extra, blob.slice(hasTag ? 10 + oldSize : 0)], { type: 'audio/mpeg' }), how, changed: true };
 }
+let albumDownloading = null;          // identificador del álbum que se está descargando completo, o null
+async function downloadAlbum(a) {
+  if (!a || !a.tracks.length) { toast('Este elemento no tiene audio que se pueda descargar', { type: 'error' }); return; }
+  if (albumDownloading) { toast(albumDownloading === a.identifier ? 'Ya se está descargando este álbum' : 'Espera a que termine la descarga del otro álbum'); return; }
+  const total = a.tracks.length;
+  if (total > 12 && !await askConfirm(`Vas a descargar ${total} canciones una detrás de otra. El navegador puede preguntarte si permites varias descargas seguidas. ¿Seguimos?`, 'Descargar álbum')) return;
+  albumDownloading = a.identifier;
+  const note = toast(`Descargando el álbum (0/${total})…`, { sticky: true, progress: true });
+  let ok = 0, failed = 0;
+  for (let i = 0; i < total; i++) {
+    if (albumDownloading !== a.identifier) break;     // se canceló (otro álbum se puso a descargar, p. ej.)
+    const t = a.tracks[i];
+    downloading.add(t.id); markDownloading(t.id, true);
+    keepBlobs.add(t.id);
+    note.set(`Descargando el álbum (${i + 1}/${total})… «${t.title}»`);
+    try {
+      const raw = await fetchBlobUrl(t, p => note.progress((i + p) / total));
+      let href = raw;
+      try {
+        const done = await withCover(await (await fetch(raw)).blob(), t);
+        if (done.changed) { href = URL.createObjectURL(done.blob); setTimeout(() => URL.revokeObjectURL(href), 30000); }
+      } catch { /* si falla al etiquetar, se entrega el archivo tal cual */ }
+      const link = document.createElement('a');
+      link.href = href; link.download = t.filename;
+      document.body.appendChild(link); link.click(); link.remove();
+      ok++;
+    } catch { failed++; }
+    downloading.delete(t.id); markDownloading(t.id, false);
+    setTimeout(() => {
+      keepBlobs.delete(t.id);
+      const c = current(), up = upcomingTrack();
+      trimBlobCache([c && c.id, up && up.id].filter(Boolean));
+    }, 20000);
+    note.progress((i + 1) / total);
+  }
+  if (albumDownloading === a.identifier) albumDownloading = null;
+  note.set(failed ? `Descargadas ${ok} de ${total} canciones (${failed} no se pudieron bajar).` : `Álbum descargado: ${plural(ok, 'canción', 'canciones')}.`).close(6000);
+}
 async function downloadTrack(t) {
   if (!t) return;
   if (t.radio) { toast('Una emisora en directo no se puede descargar'); return; }
@@ -2336,6 +2374,7 @@ function viewAlbum() {
         ${pillBtn('album-shuffle', icon('shuffle', 16) + '<span>Aleatorio</span>')}
         <button type="button" data-act="fav-album" data-id="${esc(id)}" aria-pressed="${fav}" aria-label="${fav ? 'Quitar de favoritos' : 'Añadir a favoritos'}" class="grid h-11 w-11 place-items-center rounded-full text-muted hover:text-white hover:bg-white/10 ${fav ? 'is-on' : ''}">${icon(fav ? 'heartFill' : 'heart', 22)}</button>
         <button type="button" data-act="album-queue" aria-label="Añadir todo a la cola" title="Añadir todo a la cola" class="grid h-11 w-11 place-items-center rounded-full text-muted hover:text-white hover:bg-white/10">${icon('queueAdd', 22)}</button>
+        <button type="button" data-act="album-download" aria-label="Descargar álbum completo" title="Descargar álbum completo" class="grid h-11 w-11 place-items-center rounded-full text-muted hover:text-white hover:bg-white/10">${icon('download', 20)}</button>
         <a href="${API.page(id)}" target="_blank" rel="noopener" aria-label="Ver en Archive.org" title="Ver en Archive.org" class="grid h-11 w-11 place-items-center rounded-full text-muted hover:text-white hover:bg-white/10">${icon('external', 20)}</a>
       </div>
       ${a.description ? `<p class="mt-5 max-w-3xl text-sm leading-relaxed text-muted line-clamp-3">${esc(a.description)}</p>` : ''}
@@ -4608,7 +4647,7 @@ function diagText() {
   if (diag.rate && diag.need && step && step.kind === 'mse') pace = `Llega a ${kb(diag.rate)}; la canción necesita ${kb(diag.need)} → ${diag.rate >= diag.need * 1.3 ? 'va sobrada' : diag.rate >= diag.need ? 'va justa' : 'NO alcanza'}`;
   else if (diag.ratio !== null) pace = `Ritmo de llegada: ×${diag.ratio.toFixed(2)} (por debajo de 1 no alcanza)`;
   return [
-    `Catan Music v46 · ${new Date().toLocaleString()}`,
+    `Catan Music v47 · ${new Date().toLocaleString()}`,
     `Navegador: ${browser} · pantalla ${window.innerWidth}×${window.innerHeight}`,
     `Página: ${location.protocol}//${location.host || '(archivo)'}${embedded ? ' (incrustada)' : ''} · guardado local: ${store.ok ? 'sí' : 'no'}`,
     `Conexión según el navegador: ${c ? [c.effectiveType, c.downlink ? c.downlink + ' Mbps' : '', c.rtt ? c.rtt + ' ms' : '', c.saveData ? 'ahorro de datos' : ''].filter(Boolean).join(' · ') : 'sin dato'}`,
@@ -4904,6 +4943,7 @@ document.addEventListener('click', e => {
       break;
     }
     case 'album-queue': if (state.album) addToQueue(state.album.tracks); break;
+    case 'album-download': downloadAlbum(state.album); break;
     case 'fav-album': toggleFavAlbum(id); break;
     case 'more-tracks': state.trackLimit += 200; render(); break;
     case 'retry-album': openAlbum(state.albumId); break;
@@ -5060,6 +5100,6 @@ libLoad().then(async () => {
 });
 })();
 </script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6b9ec2978515cf2',t:'MTc5NzU1MjM5NQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6b9ec2978515cf2',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
-</body>
+<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6be88a4883f26be',t:'MTc5NzYwMDc0OA=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6be88a4883f26be',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>
