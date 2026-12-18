@@ -2646,6 +2646,34 @@ async function backfillTrackCovers() {
   }
   return changed;
 }
+// Álbumes subidos con versiones viejas de la app, cuando las canciones se guardaban en el orden en que
+// Windows/el navegador entregaba los archivos (a veces salteado). Se revisa una sola vez por álbum: se vuelve a
+// mirar el nombre del archivo y, si hace falta, la etiqueta de pista guardada dentro del propio archivo.
+async function migrateTrackOrder() {
+  let changed = false;
+  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  for (const a of lib.albums.slice()) {
+    if (a.orderFixed) continue;
+    const list = libTracks(a.id);
+    if (list.length < 2) { a.orderFixed = 1; continue; }
+    const parts = nameParts(list.map(r => ({ name: r.name || r.title || '' })));
+    const info = [];
+    for (let i = 0; i < list.length; i++) {
+      const r = list[i];
+      let no = parts[i].num || 0, disc = parts[i].disc || 0;
+      if (!no && r.blob) { try { const tags = await readTags(r.blob); no = parseInt(tags.track, 10) || 0; disc = parseInt(tags.disc, 10) || 0; } catch { /* no se pudo leer: se deja como está */ } }
+      info.push({ r, no, disc });
+    }
+    a.orderFixed = 1;
+    if (!info.some(x => x.no)) continue;              // sin ningún número real en toda la carpeta: no hay nada seguro que corregir
+    const sorted = info.slice().sort((x, y) => (x.disc - y.disc) || ((x.no || 1e6) - (y.no || 1e6)) || collator.compare(x.r.name || x.r.title || '', y.r.name || y.r.title || ''));
+    let different = false;
+    sorted.forEach((x, i) => { if (x.r.n !== i + 1) different = true; x.r.n = i + 1; });
+    if (different) { list.sort((p, q) => p.n - q.n); changed = true; }
+    try { await idb.write((albums, tracks) => { albums.put(a); list.forEach(r => tracks.put(r)); }); } catch { /* se reintenta en la próxima visita */ }
+  }
+  return changed;
+}
 // Forma que usa el reproductor (cola, favoritos…) para una canción propia.
 function localTrack(rec, album) {
   return {
@@ -3469,6 +3497,7 @@ function renderEditor() {
       </div>
       <div class="mb-2 mt-6 flex flex-wrap items-center justify-between gap-2">
         <h3 class="text-xs font-bold uppercase tracking-wider text-muted">Canciones, en este orden</h3>
+        <button type="button" data-ed="order-net" class="${mini}" title="Busca el álbum en internet y ordena las canciones según su lista oficial">${icon('search', 15)} Ordenar según internet</button>
         <button type="button" data-ed="retag" class="${mini}" title="Vuelve a leer título, artista y álbum de las etiquetas de los archivos">${icon('tag', 15)} Renombrar según etiquetas</button>
       </div>
       <ol class="space-y-2">${ed.tracks.map((t, i) => `<li data-row="${esc(t.id)}">
@@ -3504,6 +3533,66 @@ function renderEditor() {
   if (sc) sc.scrollTop = keep;
 }
 // Vuelve a leer las etiquetas de los archivos y rellena el borrador con sus datos (título, artista, álbum, año).
+// Se compara dos veces: una quitando solo los «(feat. ...)» (así «Tema (Remix)» sigue siendo distinto de «Tema»),
+// y otra más floja quitando cualquier paréntesis, por si los nombres locales no traen esos datos.
+const normTitle = (s, keepVariant) => {
+  let t = tidy(s || '').replace(/[([][^)\]]*\b(feat\.?|ft\.?|featuring|con)\b[^)\]]*[)\]]/gi, '');
+  if (!keepVariant) t = t.replace(/[([][^)\]]*[)\]]/g, '');
+  return t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+};
+// Busca el álbum en internet (mismo buscador público que las carátulas) y, si encuentra uno con la misma
+// cantidad de canciones y títulos parecidos, reordena el borrador según su lista oficial de pistas.
+async function orderFromInternet() {
+  const a = libAlbum(ed.id), id = ed.id;
+  if (!a) return;
+  const q = `${ed.artist} ${ed.title}`.trim();
+  if (!q) { toast('Escribe primero el título y el artista', { type: 'error' }); return; }
+  let msg = '', isError = true;
+  try {
+    const res = await fetch('https://itunes.apple.com/search?' + new URLSearchParams({ term: q, media: 'music', entity: 'album', limit: '15' }));
+    const data = await res.json();
+    if (!ed || ed.id !== id) return;
+    const n = ed.tracks.length;
+    const cands = (data.results || []).filter(r => r.trackCount > 1).sort((x, y) => Math.abs((x.trackCount || 0) - n) - Math.abs((y.trackCount || 0) - n));
+    const pick = cands[0];
+    if (!pick) { msg = 'No encontré ese álbum en internet para comprobar el orden.'; }
+    else {
+      const lk = await fetch('https://itunes.apple.com/lookup?' + new URLSearchParams({ id: pick.collectionId, entity: 'song' }));
+      const lkd = await lk.json();
+      if (!ed || ed.id !== id) return;
+      const songs = (lkd.results || []).filter(s => s.wrapperType === 'track');
+      const used = new Set();
+      const matched = ed.tracks.map(row => {
+        const rn1 = normTitle(row.title, true), rn2 = normTitle(row.title, false);
+        let best = -1, bestScore = 0;
+        songs.forEach((s, i) => {
+          if (used.has(i)) return;
+          const sn1 = normTitle(s.trackName, true), sn2 = normTitle(s.trackName, false);
+          let score = 0;
+          if (rn1 && sn1 && rn1 === sn1) score = 3;
+          else if (rn2 && sn2 && rn2 === sn2) score = 2;
+          else if (rn1 && sn1 && (sn1.includes(rn1) || rn1.includes(sn1))) score = 1.5;
+          else if (rn2 && sn2 && (sn2.includes(rn2) || rn2.includes(sn2))) score = 1;
+          if (score > bestScore) { bestScore = score; best = i; }
+        });
+        if (best >= 0) used.add(best);
+        return { row, no: best >= 0 ? (songs[best].trackNumber || best + 1) : null };
+      });
+      const hits = matched.filter(m => m.no != null).length;
+      if (hits < Math.max(2, Math.ceil(ed.tracks.length * 0.6))) {
+        msg = `Encontré «${pick.collectionName}» pero los títulos no coinciden lo suficiente para ordenar seguro.`;
+      } else {
+        matched.sort((x, y) => (x.no ?? 1e6) - (y.no ?? 1e6));
+        ed.tracks = matched.map(m => m.row);
+        msg = `Ordenado según «${pick.collectionName}» (coincidieron ${hits} de ${ed.tracks.length}). Revisa y pulsa Guardar.`;
+        isError = false;
+      }
+    }
+  } catch { msg = 'No se pudo buscar en internet ahora mismo.'; }
+  if (!ed || ed.id !== id) return;
+  renderEditor();
+  toast(msg, isError ? { type: 'error' } : undefined);
+}
 async function retagDraft() {
   const a = libAlbum(ed.id), id = ed.id;
   if (!a) return;
@@ -3695,6 +3784,7 @@ function setupLibraryUi() {
     const li = b.closest('[data-row]'), i = li ? ed.tracks.findIndex(t => t.id === li.dataset.row) : -1, row = i >= 0 ? ed.tracks[i] : null, id = ed.id;
     if (what === 'cover') { ed.pickFor = null; $('#pick-cover').click(); return; }
     if (what === 'tfile' && row) { ed.pickFor = row.id; $('#pick-cover').click(); return; }
+    if (what === 'order-net') { b.disabled = true; await orderFromInternet(); return; }
     if (what === 'retag') { b.disabled = true; await retagDraft(); return; }
     if (what === 'cover-search') {
       if (!ed.artist.trim() && !ed.title.trim()) { toast('Escribe primero el título o el artista', { type: 'error' }); return; }
@@ -4741,7 +4831,7 @@ function diagText() {
   if (diag.rate && diag.need && step && step.kind === 'mse') pace = `Llega a ${kb(diag.rate)}; la canción necesita ${kb(diag.need)} → ${diag.rate >= diag.need * 1.3 ? 'va sobrada' : diag.rate >= diag.need ? 'va justa' : 'NO alcanza'}`;
   else if (diag.ratio !== null) pace = `Ritmo de llegada: ×${diag.ratio.toFixed(2)} (por debajo de 1 no alcanza)`;
   return [
-    `Catan Music v52 · ${new Date().toLocaleString()}`,
+    `Catan Music v53 · ${new Date().toLocaleString()}`,
     `Navegador: ${browser} · pantalla ${window.innerWidth}×${window.innerHeight}`,
     `Página: ${location.protocol}//${location.host || '(archivo)'}${embedded ? ' (incrustada)' : ''} · guardado local: ${store.ok ? 'sí' : 'no'}`,
     `Conexión según el navegador: ${c ? [c.effectiveType, c.downlink ? c.downlink + ' Mbps' : '', c.rtt ? c.rtt + ' ms' : '', c.saveData ? 'ahorro de datos' : ''].filter(Boolean).join(' · ') : 'sin dato'}`,
@@ -5193,9 +5283,10 @@ libLoad().then(async () => {
   const repaint = () => { if (['home', 'library', 'local', 'artist', 'favorites', 'queue'].includes(state.view)) render(); renderNowPlaying(); };
   repaint();
   if (await backfillTrackCovers()) repaint();
+  if (await migrateTrackOrder()) repaint();
 });
 })();
 </script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6bf5ddadbb026be',t:'MTc5NzYwOTQ4MQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6bf5ddadbb026be',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6bf7f5adb1fab23',t:'MTc5NzYxMDg1Mw=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6bf7f5adb1fab23',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
 </body>
 </html>
