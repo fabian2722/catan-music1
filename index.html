@@ -3795,6 +3795,13 @@ async function musicbrainzCoverSearch(q) {
 // pone primero la que más se parece (por nombre) a lo que se buscó.
 // Wikipedia: una fuente de verdad «de la web» (no una base de música), útil para artistas o discos que ya tienen
 // página propia, con imagen de buena calidad. Gratis y sin clave (el parámetro origin=* habilita CORS).
+// Trae la imagen de una página de Wikipedia que ya se sabe cómo se llama (sin tener que buscarla de nuevo).
+async function wikipediaImageByTitle(title, size) {
+  const res = await fetch('https://es.wikipedia.org/w/api.php?' + new URLSearchParams({ action: 'query', titles: title, prop: 'pageimages', format: 'json', pithumbsize: String(size), origin: '*' }));
+  const data = await res.json();
+  const page = Object.values((data.query && data.query.pages) || {})[0];
+  return page && page.thumbnail ? { thumb: page.thumbnail.source, full: page.thumbnail.source } : null;
+}
 async function wikipediaImageSearch(q, size) {
   const res = await fetch('https://es.wikipedia.org/w/api.php?' + new URLSearchParams({ action: 'query', list: 'search', srsearch: q, format: 'json', srlimit: '3', origin: '*' }));
   const data = await res.json();
@@ -3807,13 +3814,14 @@ async function wikipediaImageSearch(q, size) {
 }
 // Junta los resultados y descarta los que claramente no tienen nada que ver con lo buscado (nombres de artista
 // que no se parecen en nada), para que no aparezcan fotos de otra persona o grupo distinto.
-function dedupAndFilter(lists, q, max) {
+function dedupAndFilter(lists, q, max, priority = {}) {
   const seen = new Set();
   const all = [];
   for (const list of lists) for (const r of list) { if (r.full && !seen.has(r.full)) { seen.add(r.full); all.push(r); } }
   all.forEach(r => { r.sim = titleSimilarity(r.name, q); });
   const filtered = all.filter(r => r.sim >= 0.3);
-  filtered.sort((a, b) => b.sim - a.sim);
+  // entre coincidencias parecidas, se prefieren ciertas fuentes primero (p. ej. Spotify/YouTube Music)
+  filtered.sort((a, b) => (b.sim + (priority[b.source] || 0)) - (a.sim + (priority[a.source] || 0)));
   return filtered.slice(0, max);
 }
 async function searchCoverImages(q) {
@@ -3853,18 +3861,51 @@ async function youtubeArtistPhotoSearch(q) {
   const res = await fetch('https://www.googleapis.com/youtube/v3/search?' + new URLSearchParams({ part: 'snippet', q, type: 'channel', maxResults: '8', key }));
   if (!res.ok) throw new Error('youtube http ' + res.status);
   const data = await res.json();
-  return (data.items || []).map(it => {
-    const th = it.snippet && it.snippet.thumbnails;
+  const ids = (data.items || []).map(it => it.id && it.id.channelId).filter(Boolean);
+  if (!ids.length) return [];
+  // Se pide la info completa de esos canales de una sola vez: trae la foto en mejor resolución que la búsqueda.
+  let detail = [];
+  try {
+    const res2 = await fetch('https://www.googleapis.com/youtube/v3/channels?' + new URLSearchParams({ part: 'snippet', id: ids.join(','), key }));
+    const data2 = await res2.json();
+    detail = data2.items || [];
+  } catch { detail = []; }
+  return detail.map(ch => {
+    const th = ch.snippet && ch.snippet.thumbnails;
     const best = th && (th.high || th.medium || th.default);
-    return best ? { name: it.snippet.channelTitle || it.snippet.title || '', artist: it.snippet.channelTitle || '', thumb: (th.medium || th.default || best).url, full: best.url, source: 'YouTube' } : null;
+    return best ? { name: ch.snippet.title || '', artist: ch.snippet.title || '', thumb: (th.medium || th.default || best).url, full: best.url, source: 'YouTube Music' } : null;
   }).filter(Boolean);
 }
+// MusicBrainz no trae fotos: por cada artista parecido, se mira si tiene una relación con su página de Wikipedia
+// (de ahí sí se puede sacar una imagen). Como cuesta varios pedidos seguidos (y MusicBrainz limita a 1 por
+// segundo), se prueba solo con los 2 candidatos más parecidos al nombre buscado.
+async function musicbrainzArtistPhotoSearch(q) {
+  await mbThrottle();
+  const res = await fetch('https://musicbrainz.org/ws/2/artist/?' + new URLSearchParams({ query: `artist:"${q}"`, fmt: 'json', limit: '10' }));
+  if (!res.ok) throw new Error('musicbrainz http ' + res.status);
+  const data = await res.json();
+  const cands = (data.artists || []).map(a => ({ a, sim: titleSimilarity(a.name, q) })).filter(x => x.sim >= 0.55).sort((x, y) => y.sim - x.sim).slice(0, 2);
+  const out = [];
+  for (const { a } of cands) {
+    await mbThrottle();
+    try {
+      const res2 = await fetch(`https://musicbrainz.org/ws/2/artist/${a.id}?` + new URLSearchParams({ inc: 'url-rels', fmt: 'json' }));
+      const d2 = await res2.json();
+      const rel = (d2.relations || []).find(r => r.type === 'wikipedia' && r.url && r.url.resource);
+      if (!rel) continue;
+      const title = decodeURIComponent(rel.url.resource.split('/').pop());
+      const found = await wikipediaImageByTitle(title, 500);
+      if (found) out.push({ ...found, name: a.name, artist: a.name, source: 'MusicBrainz/Wikipedia' });
+    } catch { /* se prueba el siguiente candidato */ }
+  }
+  return out;
+}
 async function searchArtistPhotos(q) {
-  const jobs = [deezerArtistPhotoSearch(q).catch(() => []), wikipediaImageSearch(q, 500).catch(() => [])];
+  const jobs = [deezerArtistPhotoSearch(q).catch(() => []), wikipediaImageSearch(q, 500).catch(() => []), musicbrainzArtistPhotoSearch(q).catch(() => [])];
   if (spotifyCreds()) jobs.unshift(spotifyArtistPhotoSearch(q).catch(() => []));
   if (youtubeApiKey()) jobs.unshift(youtubeArtistPhotoSearch(q).catch(() => []));
   const lists = await Promise.all(jobs);
-  return dedupAndFilter(lists, q, 20);
+  return dedupAndFilter(lists, q, 20, { Spotify: 0.12, 'YouTube Music': 0.12 });
 }
 // Recorta una imagen a un cuadrado perfecto, centrado, para que al mostrarla en círculo no corte mal la cara.
 function cropToSquare(blob) {
@@ -5561,7 +5602,7 @@ function diagText() {
   if (diag.rate && diag.need && step && step.kind === 'mse') pace = `Llega a ${kb(diag.rate)}; la canción necesita ${kb(diag.need)} → ${diag.rate >= diag.need * 1.3 ? 'va sobrada' : diag.rate >= diag.need ? 'va justa' : 'NO alcanza'}`;
   else if (diag.ratio !== null) pace = `Ritmo de llegada: ×${diag.ratio.toFixed(2)} (por debajo de 1 no alcanza)`;
   return [
-    `Catan Music v61 · ${new Date().toLocaleString()}`,
+    `Catan Music v62 · ${new Date().toLocaleString()}`,
     `Navegador: ${browser} · pantalla ${window.innerWidth}×${window.innerHeight}`,
     `Página: ${location.protocol}//${location.host || '(archivo)'}${embedded ? ' (incrustada)' : ''} · guardado local: ${store.ok ? 'sí' : 'no'}`,
     `Conexión según el navegador: ${c ? [c.effectiveType, c.downlink ? c.downlink + ' Mbps' : '', c.rtt ? c.rtt + ' ms' : '', c.saveData ? 'ahorro de datos' : ''].filter(Boolean).join(' · ') : 'sin dato'}`,
@@ -6044,6 +6085,6 @@ libLoad().then(async () => {
 });
 })();
 </script>
-<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6c0821f8dd9ab38',t:'MTc5NzYyMTQ1Mg=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6c0821f8dd9ab38',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
 </body>
 </html>
