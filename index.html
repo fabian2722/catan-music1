@@ -3793,16 +3793,34 @@ async function musicbrainzCoverSearch(q) {
 }
 // Junta los resultados de todas las fuentes activas para una misma búsqueda, sin duplicar la misma imagen, y
 // pone primero la que más se parece (por nombre) a lo que se buscó.
-async function searchCoverImages(q) {
-  const jobs = [itunesCoverSearch(q).catch(() => []), deezerCoverSearch(q).catch(() => []), musicbrainzCoverSearch(q).catch(() => [])];
-  if (spotifyCreds()) jobs.unshift(spotifyCoverSearch(q).catch(() => []));
-  const lists = await Promise.all(jobs);
+// Wikipedia: una fuente de verdad «de la web» (no una base de música), útil para artistas o discos que ya tienen
+// página propia, con imagen de buena calidad. Gratis y sin clave (el parámetro origin=* habilita CORS).
+async function wikipediaImageSearch(q, size) {
+  const res = await fetch('https://es.wikipedia.org/w/api.php?' + new URLSearchParams({ action: 'query', list: 'search', srsearch: q, format: 'json', srlimit: '3', origin: '*' }));
+  const data = await res.json();
+  const hits = ((data.query && data.query.search) || []).filter(h => titleSimilarity(h.title, q) >= 0.55).slice(0, 2);
+  if (!hits.length) return [];
+  const res2 = await fetch('https://es.wikipedia.org/w/api.php?' + new URLSearchParams({ action: 'query', titles: hits.map(h => h.title).join('|'), prop: 'pageimages', format: 'json', pithumbsize: String(size), origin: '*' }));
+  const data2 = await res2.json();
+  const pages = Object.values((data2.query && data2.query.pages) || {});
+  return pages.filter(p => p.thumbnail).map(p => ({ name: p.title, artist: p.title, thumb: p.thumbnail.source, full: p.thumbnail.source, source: 'Wikipedia' }));
+}
+// Junta los resultados y descarta los que claramente no tienen nada que ver con lo buscado (nombres de artista
+// que no se parecen en nada), para que no aparezcan fotos de otra persona o grupo distinto.
+function dedupAndFilter(lists, q, max) {
   const seen = new Set();
   const all = [];
   for (const list of lists) for (const r of list) { if (r.full && !seen.has(r.full)) { seen.add(r.full); all.push(r); } }
   all.forEach(r => { r.sim = titleSimilarity(r.name, q); });
-  all.sort((a, b) => b.sim - a.sim);
-  return all.slice(0, 24);
+  const filtered = all.filter(r => r.sim >= 0.3);
+  filtered.sort((a, b) => b.sim - a.sim);
+  return filtered.slice(0, max);
+}
+async function searchCoverImages(q) {
+  const jobs = [itunesCoverSearch(q).catch(() => []), deezerCoverSearch(q).catch(() => []), musicbrainzCoverSearch(q).catch(() => []), wikipediaImageSearch(q, 600).catch(() => [])];
+  if (spotifyCreds()) jobs.unshift(spotifyCoverSearch(q).catch(() => []));
+  const lists = await Promise.all(jobs);
+  return dedupAndFilter(lists, q, 24);
 }
 /* ---- Búsqueda de FOTOS DE ARTISTA (distinto de las portadas de álbum: acá la foto se recorta a un cuadrado
    antes de guardarla, porque se ve en círculo). iTunes no trae ninguna foto en su búsqueda de artistas (se
@@ -3827,15 +3845,10 @@ async function spotifyArtistPhotoSearch(q) {
   }).filter(Boolean);
 }
 async function searchArtistPhotos(q) {
-  const jobs = [deezerArtistPhotoSearch(q).catch(() => [])];
+  const jobs = [deezerArtistPhotoSearch(q).catch(() => []), wikipediaImageSearch(q, 500).catch(() => [])];
   if (spotifyCreds()) jobs.unshift(spotifyArtistPhotoSearch(q).catch(() => []));
   const lists = await Promise.all(jobs);
-  const seen = new Set();
-  const all = [];
-  for (const list of lists) for (const r of list) { if (r.full && !seen.has(r.full)) { seen.add(r.full); all.push(r); } }
-  all.forEach(r => { r.sim = titleSimilarity(r.name, q); });
-  all.sort((a, b) => b.sim - a.sim);
-  return all.slice(0, 16);
+  return dedupAndFilter(lists, q, 16);
 }
 // Recorta una imagen a un cuadrado perfecto, centrado, para que al mostrarla en círculo no corte mal la cara.
 function cropToSquare(blob) {
@@ -5523,7 +5536,7 @@ function diagText() {
   if (diag.rate && diag.need && step && step.kind === 'mse') pace = `Llega a ${kb(diag.rate)}; la canción necesita ${kb(diag.need)} → ${diag.rate >= diag.need * 1.3 ? 'va sobrada' : diag.rate >= diag.need ? 'va justa' : 'NO alcanza'}`;
   else if (diag.ratio !== null) pace = `Ritmo de llegada: ×${diag.ratio.toFixed(2)} (por debajo de 1 no alcanza)`;
   return [
-    `Catan Music v59 · ${new Date().toLocaleString()}`,
+    `Catan Music v60 · ${new Date().toLocaleString()}`,
     `Navegador: ${browser} · pantalla ${window.innerWidth}×${window.innerHeight}`,
     `Página: ${location.protocol}//${location.host || '(archivo)'}${embedded ? ' (incrustada)' : ''} · guardado local: ${store.ok ? 'sí' : 'no'}`,
     `Conexión según el navegador: ${c ? [c.effectiveType, c.downlink ? c.downlink + ' Mbps' : '', c.rtt ? c.rtt + ' ms' : '', c.saveData ? 'ahorro de datos' : ''].filter(Boolean).join(' · ') : 'sin dato'}`,
@@ -5997,6 +6010,6 @@ libLoad().then(async () => {
 });
 })();
 </script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6c041f23c66efc5',t:'MTc5NzYxODgyNA=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6c041f23c66efc5',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6c055d3cea7efc5',t:'MTc5NzYxOTYzOA=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6c055d3cea7efc5',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
 </body>
 </html>
