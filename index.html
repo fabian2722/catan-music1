@@ -3399,7 +3399,7 @@ function openAlbumEditor(albumId, focusTrackId = null) {
   ed = {
     id: albumId, title: a.title, artist: a.artist || '', year: a.year || '', temp: [], pickFor: null, urlDraft: '',
     cover: a.cover || null, coverUrl: a.coverUrl || '', coverSrc: lib.covers.get(a.id) || '', coverChanged: false,
-    coverSearching: false, coverResults: null,
+    coverSearching: false, coverResults: null, coverFallback: false,
     tracks: libTracks(albumId).map(t => ({ id: t.id, title: t.title, artist: t.artist || '', open: false, urlDraft: '',
       cover: t.cover || null, coverUrl: t.coverUrl || '', coverSrc: lib.tcovers.get(t.id) || '', coverChanged: false }))
   };
@@ -3456,7 +3456,7 @@ function renderEditor() {
           </div>
         </div>
         ${ed.coverResults ? `<div class="w-full sm:w-auto">
-          <p class="text-xs font-bold uppercase tracking-wider text-muted">${ed.coverResults.length ? 'Elige una portada' : 'No encontré ninguna portada para eso'}</p>
+          <p class="text-xs font-bold uppercase tracking-wider text-muted">${ed.coverResults.length ? (ed.coverFallback ? 'No encontré algo exacto: esto hay de ese nombre' : 'Elige una portada') : 'No encontré ninguna portada, ni por el artista ni por el título'}</p>
           <div class="mt-2 flex flex-wrap gap-2">${ed.coverResults.map(r => `<button type="button" data-ed="cover-pick" data-url="${esc(r.full)}" class="group relative h-16 w-16 shrink-0 overflow-hidden rounded-lg bg-raised ring-1 ring-white/10 hover:ring-accent" title="${esc(r.name)} · ${esc(r.artist)}"><img src="${esc(r.thumb)}" alt="" class="h-full w-full object-cover"></button>`).join('')}</div>
         </div>` : ''}
         <div class="min-w-0 flex-1 space-y-3">
@@ -3697,19 +3697,25 @@ function setupLibraryUi() {
     if (what === 'tfile' && row) { ed.pickFor = row.id; $('#pick-cover').click(); return; }
     if (what === 'retag') { b.disabled = true; await retagDraft(); return; }
     if (what === 'cover-search') {
-      const q = `${ed.artist} ${ed.title}`.trim();
-      if (!q) { toast('Escribe primero el título o el artista', { type: 'error' }); return; }
-      ed.coverSearching = true; ed.coverResults = null;
+      if (!ed.artist.trim() && !ed.title.trim()) { toast('Escribe primero el título o el artista', { type: 'error' }); return; }
+      ed.coverSearching = true; ed.coverResults = null; ed.coverFallback = false;
       renderEditor();
-      try {
-        // Búsqueda pública de portadas (la misma que usa Apple Music): no hace falta ninguna clave.
-        const res = await fetch('https://itunes.apple.com/search?' + new URLSearchParams({ term: q, media: 'music', limit: '6' }));
-        const data = await res.json();
-        if (!ed || ed.id !== id) return;
-        ed.coverResults = (data.results || []).filter(r => r.artworkUrl100)
-          .map(r => ({ name: r.collectionName || r.trackName || '', artist: r.artistName || '', thumb: r.artworkUrl100, full: r.artworkUrl100.replace('100x100bb', '600x600bb') }));
-      } catch { if (ed && ed.id === id) ed.coverResults = []; }
-      if (ed && ed.id === id) ed.coverSearching = false;
+      // Si el título es muy largo o trae cosas de más (nombres de otras canciones, «feat.», etc.), puede no
+      // encontrar nada: en ese caso se repite buscando solo por el artista, y si tampoco, solo por el título.
+      const tries = [`${ed.artist} ${ed.title}`.trim(), ed.artist.trim(), ed.title.trim()].filter((q, i, a) => q && a.indexOf(q) === i);
+      let found = [], usedFallback = false;
+      for (let k = 0; k < tries.length; k++) {
+        try {
+          // Búsqueda pública de portadas (la misma que usa Apple Music): no hace falta ninguna clave.
+          const res = await fetch('https://itunes.apple.com/search?' + new URLSearchParams({ term: tries[k], media: 'music', limit: '6' }));
+          const data = await res.json();
+          if (!ed || ed.id !== id) return;
+          found = (data.results || []).filter(r => r.artworkUrl100)
+            .map(r => ({ name: r.collectionName || r.trackName || '', artist: r.artistName || '', thumb: r.artworkUrl100, full: r.artworkUrl100.replace('100x100bb', '600x600bb') }));
+        } catch { found = []; }
+        if (found.length) { usedFallback = k > 0; break; }
+      }
+      if (ed && ed.id === id) { ed.coverResults = found; ed.coverFallback = usedFallback; ed.coverSearching = false; }
       renderEditor();
       return;
     }
@@ -4738,7 +4744,7 @@ function diagText() {
   if (diag.rate && diag.need && step && step.kind === 'mse') pace = `Llega a ${kb(diag.rate)}; la canción necesita ${kb(diag.need)} → ${diag.rate >= diag.need * 1.3 ? 'va sobrada' : diag.rate >= diag.need ? 'va justa' : 'NO alcanza'}`;
   else if (diag.ratio !== null) pace = `Ritmo de llegada: ×${diag.ratio.toFixed(2)} (por debajo de 1 no alcanza)`;
   return [
-    `Catan Music v50 · ${new Date().toLocaleString()}`,
+    `Catan Music v51 · ${new Date().toLocaleString()}`,
     `Navegador: ${browser} · pantalla ${window.innerWidth}×${window.innerHeight}`,
     `Página: ${location.protocol}//${location.host || '(archivo)'}${embedded ? ' (incrustada)' : ''} · guardado local: ${store.ok ? 'sí' : 'no'}`,
     `Conexión según el navegador: ${c ? [c.effectiveType, c.downlink ? c.downlink + ' Mbps' : '', c.rtt ? c.rtt + ' ms' : '', c.saveData ? 'ahorro de datos' : ''].filter(Boolean).join(' · ') : 'sin dato'}`,
@@ -5193,6 +5199,6 @@ libLoad().then(async () => {
 });
 })();
 </script>
-<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6bec5a8caf4571e',t:'MTc5NzYwMzI0Nw=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6bec5a8caf4571e',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6bed885f93b8e4f',t:'MTc5NzYwNDAyMA=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6bed885f93b8e4f',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
+</body>
 </html>
