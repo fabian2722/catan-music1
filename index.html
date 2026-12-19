@@ -168,10 +168,10 @@
           <svg viewBox="0 0 24 24" class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M17.7 7.8A7.1 7.1 0 1 0 17.7 16.2"/><path d="M10.2 8.9v6.2l5.2-3.1z" fill="currentColor" stroke="none"/></svg>
         </a>
         <form id="search-form" role="search" class="relative flex-1 max-w-xl">
-          <label for="q" class="sr-only">Buscar en Archive.org</label>
+          <label for="q" class="sr-only">Buscar en tu música</label>
           <span class="absolute left-3.5 top-1/2 -translate-y-1/2 text-muted pointer-events-none"><i data-icon="search" data-size="18"></i></span>
           <input id="q" type="search" autocomplete="off" spellcheck="false" enterkeyhint="search"
-                 placeholder="Artistas, álbumes, conciertos, géneros…"
+                 placeholder="Artistas, álbumes o canciones de tu música…"
                  class="w-full h-11 pl-10 pr-10 rounded-full bg-panel border border-line text-[15px] placeholder:text-zinc-500 hover:border-fg/20 focus:border-accent focus:outline-none transition-colors">
           <button type="button" data-act="clear-search" id="q-clear" aria-label="Borrar búsqueda" class="hidden absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 place-items-center rounded-full text-muted hover:text-fg"><i data-icon="x" data-size="16"></i></button>
         </form>
@@ -679,7 +679,7 @@ function buildAlbum(id, data) {
    ============================================================ */
 const state = {
   view: 'home',
-  search: { q: '', docs: [], page: 1, total: 0, loading: false, loadingMore: false, error: null },
+  search: { q: '' },
   album: null, albumId: null, albumError: null, trackLimit: 100,
   favTab: 'tracks',
   queue: store.get('queue', []),
@@ -1593,6 +1593,26 @@ function next() {
   const ni = nextIndex(true);
   if (ni >= 0) loadTrack(ni, true);
 }
+// Cuando se termina de reproducir todo y no está puesto «repetir», en vez de quedarse en silencio sigue con el
+// próximo álbum de Mi música (nunca el mismo que acaba de sonar), para no tener que elegir de nuevo cada vez.
+function nextAlbumAfter(t) {
+  if (!t || !t.local || !t.albumId || lib.albums.length < 2) return null;
+  const ids = lib.albums.map(a => a.id);
+  const i = ids.indexOf(t.albumId);
+  if (i < 0) return null;
+  for (let step = 1; step <= ids.length; step++) {
+    const a = libAlbum(ids[(i + step) % ids.length]);
+    if (a && a.id !== t.albumId && libTracks(a.id).length) return a;
+  }
+  return null;
+}
+function autoContinue() {
+  const a = nextAlbumAfter(current());
+  const list = a ? localList(a.id) : [];
+  if (!a || !list.length) { state.wantPlay = false; updatePlayUI(); return; }
+  toast(`Siguiendo con «${a.title}»`);
+  playList(list, 0);
+}
 function prev() {
   if (sc.active) { scStep(-1); return; }
   if (!current()) return;
@@ -1720,7 +1740,7 @@ function bindAudio(a) {
     if (state.repeat === 'one') { audio.currentTime = 0; play(); return; }
     const ni = nextIndex(false);
     if (ni >= 0) loadTrack(ni, true);
-    else { state.wantPlay = false; updatePlayUI(); }
+    else autoContinue();
   }));
   a.addEventListener('error', mine(() => {
     if (audio.error && audio.error.code === 1) return;    // carga cancelada por nosotros
@@ -2527,27 +2547,6 @@ function mixCard(m) {
     <span class="absolute bottom-3 right-3 grid h-11 w-11 translate-y-2 place-items-center rounded-full bg-accent text-onaccent opacity-0 shadow-lg transition-all group-hover:translate-y-0 group-hover:opacity-100">${icon('play', 20)}</span>
   </a>`;
 }
-// «Recomendado para ti»: a partir de lo último que escuchaste de Archive.org, busca más de ese mismo artista.
-// No es una IA ni datos inventados: es una búsqueda real, basada en tu propio historial de reproducción.
-const recoState = { creator: null, docs: null };
-async function loadRecommended() {
-  const last = state.recents.find(a => a.creator);
-  if (!last) { recoState.creator = null; recoState.docs = null; return; }
-  if (recoState.creator === last.creator && recoState.docs) return;
-  recoState.creator = last.creator; recoState.docs = null;
-  try {
-    const known = new Set(state.recents.map(a => a.identifier));
-    const docs = (await apiSearch(last.creator, 1)).docs.filter(d => !known.has(d.identifier)).slice(0, 12);
-    if (recoState.creator !== last.creator) return;      // cambió mientras tanto
-    recoState.docs = docs;
-  } catch { recoState.docs = []; }
-  if (state.view === 'home') { const el = $('#reco-shelf'); if (el) { el.outerHTML = recoBody(); resolveCardArt(); } }
-}
-function recoBody() {
-  if (!recoState.docs) return `<div id="reco-shelf" class="shelf">${cardSkeletons(8)}</div>`;
-  if (!recoState.docs.length) return '';
-  return `<div id="reco-shelf" class="shelf">${recoState.docs.map(albumCard).join('')}</div>`;
-}
 function shelfBody(s) {
   if (s.error) return `<p class="text-sm text-muted">No se pudo cargar esta sección. <a href="#/search/${encodeURIComponent(s.q)}" class="underline hover:text-accent">Abrirla en el buscador</a>.</p>`;
   if (!s.docs) return `<div class="shelf">${cardSkeletons(8)}</div>`;
@@ -2557,14 +2556,12 @@ function viewHome() {
   const sections = [];
   const mixes = dailyMixes();
   if (mixes.length) sections.push(`${sectionTitle('Hecho para ti')}<div class="shelf">${mixes.map(mixCard).join('')}</div>`);
-  if (recoState.docs === null) loadRecommended();
-  if (recoState.creator) sections.push(`${sectionTitle(`Porque escuchaste ${esc(recoState.creator)}`)}${recoBody()}`);
   if (lib.albums.length) sections.push(`${sectionTitle('Mi música', '#/library')}<div class="shelf">${lib.albums.slice(0, 12).map(localCard).join('')}</div>`);
-  if (state.recents.length) sections.push(`${sectionTitle('Escuchado recientemente')}<div class="shelf">${state.recents.map(albumCard).join('')}</div>`);
-  SHELVES.forEach((s, i) => sections.push(`${sectionTitle(s.title, '#/search/' + encodeURIComponent(s.q))}<div id="shelf-${i}">${shelfBody(s)}</div>`));
+  if (state.playlists.length) sections.push(`${sectionTitle('Tus playlists', '#/library')}<div class="shelf">${state.playlists.slice(0, 12).map(playlistCard).join('')}</div>`);
+  if (!lib.albums.length && !mixes.length) sections.push(emptyState('library', 'Todavía no has subido música', 'Sube canciones en Mi música para empezar a escuchar.', primaryLink('#/library', 'Ir a Mi música')));
   return `<h1 class="sr-only">Inicio</h1>
   ${sections.map((html, i) => `<section class="${i ? 'mt-10' : ''}">${html}</section>`).join('')}
-  <p class="mt-10 text-xs text-zinc-500">Catan Music · Internet Archive, tu propia música, tus emisoras y SoundCloud · <button type="button" data-act="download-app" class="underline hover:text-fg">Descargar index.html</button> · <button type="button" data-act="diag" class="underline hover:text-fg">Diagnóstico</button></p>`;
+  <p class="mt-10 text-xs text-zinc-500">Catan Music · Tu propia música, tus emisoras y SoundCloud · <button type="button" data-act="download-app" class="underline hover:text-fg">Descargar index.html</button> · <button type="button" data-act="diag" class="underline hover:text-fg">Diagnóstico</button></p>`;
 }
 let shelvesRequested = false;
 function loadShelves() {
@@ -2591,56 +2588,43 @@ function loadShelves() {
 }
 
 /* ---- Búsqueda ---- */
+// Busca en tu propia música subida (ya no en Archive.org): por título de álbum, artista, o título de canción.
+// Si el texto coincide con un artista que ya conoces, se muestra como su página: álbumes y sencillos separados.
+function searchLocalLibrary(q) {
+  const n = normText(q);
+  if (!n) return { artist: null, albums: [], singles: [] };
+  const artists = Array.from(knownArtists().values());
+  const artistMatch = artists.find(a => normText(a.name) === n) || artists.find(a => normText(a.name).includes(n) || n.includes(normText(a.name)));
+  if (artistMatch) {
+    const an = normText(artistMatch.name);
+    const localAlbums = lib.albums.filter(a => (' ' + normText(a.artist) + ' ').includes(' ' + an + ' ') || libTracks(a.id).some(r => normText(r.artist) === an));
+    return { artist: artistMatch.name, albums: localAlbums.filter(a => libKind(a) === 'album'), singles: localAlbums.filter(a => libKind(a) === 'single') };
+  }
+  const matches = lib.albums.filter(a => normText(a.title).includes(n) || normText(a.artist).includes(n) || libTracks(a.id).some(r => normText(r.title).includes(n) || normText(r.artist).includes(n)));
+  return { artist: null, albums: matches.filter(a => libKind(a) === 'album'), singles: matches.filter(a => libKind(a) === 'single') };
+}
 function viewSearch() {
-  const s = state.search;
-  if (!s.q) {
+  const q = state.search.q;
+  if (!q) {
     return `
     <h1 class="font-display text-2xl font-bold md:text-3xl">Buscar</h1>
-    <p class="mt-1 text-muted">Escribe arriba un artista, álbum, concierto o género. Los resultados se ordenan por número de descargas.</p>
+    <p class="mt-1 text-muted">Escribe arriba un artista, álbum o canción de tu propia música.</p>
     ${state.searches.length ? `<section class="mt-8">
       <div class="mb-3 flex items-center justify-between"><h2 class="font-display text-lg font-bold">Búsquedas recientes</h2><button type="button" data-act="clear-searches" class="text-sm font-semibold text-muted hover:text-accent">Borrar</button></div>
-      <div class="flex flex-wrap gap-2">${state.searches.map(q => `<a href="#/search/${encodeURIComponent(q)}" class="inline-flex h-10 items-center gap-2 rounded-full bg-panel border border-line px-4 text-sm font-semibold hover:border-accent hover:text-accent">${icon('clock', 15)}${esc(q)}</a>`).join('')}</div>
+      <div class="flex flex-wrap gap-2">${state.searches.map(qq => `<a href="#/search/${encodeURIComponent(qq)}" class="inline-flex h-10 items-center gap-2 rounded-full bg-panel border border-line px-4 text-sm font-semibold hover:border-accent hover:text-accent">${icon('clock', 15)}${esc(qq)}</a>`).join('')}</div>
     </section>` : ''}
-    <section class="mt-8"><h2 class="mb-3 font-display text-lg font-bold">Explorar por género</h2><div class="flex flex-wrap gap-2">${genreChips()}</div></section>`;
+    ${!lib.albums.length ? `<section class="mt-8">${emptyState('library', 'Todavía no has subido música', 'Sube canciones en Mi música para poder buscarlas acá.', primaryLink('#/library', 'Ir a Mi música'))}</section>` : ''}`;
   }
-  const head = `<h1 class="font-display text-2xl font-bold md:text-3xl">Resultados para «${esc(s.q)}»</h1>`;
-  if (s.loading) return `${head}<p class="mt-1 text-muted">Buscando en Archive.org…</p><div class="cards mt-6">${cardSkeletons(15)}</div>`;
-  if (s.error) return `${head}${emptyState('search', 'No se pudo completar la búsqueda', 'Archive.org no respondió o la consulta no es válida. Revisa tu conexión e inténtalo de nuevo.', pillBtn('retry-search', 'Reintentar'))}`;
-  if (!s.docs.length) return `${head}${emptyState('search', 'Sin resultados', 'Prueba con otro nombre, menos palabras o un género distinto.')}`;
-  const more = s.docs.length < s.total;
+  const r = searchLocalLibrary(q);
+  const head = `<h1 class="font-display text-2xl font-bold md:text-3xl">Resultados para «${esc(q)}»</h1>`;
+  const total = r.albums.length + r.singles.length;
+  if (!total) return `${head}${emptyState('search', 'Sin resultados', 'Prueba con otro nombre de artista, álbum o canción de tu música.')}`;
   return `${head}
-    <p class="mt-1 text-sm text-muted">${plural(s.total, 'resultado', 'resultados')} · ordenados por descargas</p>
-    <div class="cards mt-6">${s.docs.map(albumCard).join('')}</div>
-    ${more ? `<div class="mt-8 flex justify-center">${s.loadingMore
-      ? `<span class="inline-flex h-11 items-center gap-2 px-5 text-sm text-muted">${icon('spinner', 18)} Cargando…</span>`
-      : pillBtn('load-more', 'Cargar más resultados')}</div>` : ''}`;
+    <p class="mt-1 text-sm text-muted">${r.artist ? `${plural(total, 'colección', 'colecciones')} de ${artistLink(r.artist)}` : `${plural(total, 'resultado', 'resultados')} en tu música`}</p>
+    ${r.albums.length ? `<section class="mt-6">${sectionTitle('Álbumes')}<div class="cards mt-4">${r.albums.map(localCard).join('')}</div></section>` : ''}
+    ${r.singles.length ? `<section class="mt-8">${sectionTitle(r.artist ? 'Sencillos y EPs' : 'Sencillos')}<div class="cards mt-4">${r.singles.map(localCard).join('')}</div></section>` : ''}`;
 }
 
-let searchCtl = null;
-async function runSearch(q, page = 1) {
-  q = q.trim();
-  if (searchCtl) searchCtl.abort();
-  if (!q) { state.search = { q: '', docs: [], page: 1, total: 0, loading: false, loadingMore: false, error: null }; if (state.view === 'search') render(); return; }
-  if (page === 1) state.search = { q, docs: [], page: 1, total: 0, dropped: 0, raw: false, loading: true, loadingMore: false, error: null };
-  else state.search.loadingMore = true;
-  if (state.view === 'search') render();
-  const ctl = searchCtl = new AbortController();
-  try {
-    const r = await apiSearch(q, page, ctl.signal, page > 1 && state.search.raw);
-    if (ctl.signal.aborted) return;
-    const s = state.search;
-    s.dropped = (s.dropped || 0) + (r.dropped || 0);
-    s.total = Math.max(s.docs.length, r.total - s.dropped); s.page = page; s.raw = r.raw;
-    s.docs = page === 1 ? r.docs : s.docs.concat(r.docs.filter(d => !s.docs.some(x => x.identifier === d.identifier)));
-    if (!r.docs.length) s.total = s.docs.length;
-    s.loading = false; s.loadingMore = false; s.error = null;
-  } catch (err) {
-    if (err && err.name === 'AbortError') return;
-    state.search.loading = false; state.search.loadingMore = false;
-    if (page === 1) state.search.error = true; else toast('No se pudieron cargar más resultados', { type: 'error' });
-  }
-  if (state.view === 'search') render();
-}
 function rememberSearch(q) {
   q = (q || '').trim();
   if (q.length < 2) return;
@@ -3187,11 +3171,6 @@ function viewArtist() {
   const localAlbums = lib.albums.filter(a => (' ' + normText(a.artist) + ' ').includes(' ' + n + ' ') || normText(a.title) === n);
   const albums = localAlbums.filter(a => libKind(a) === 'album');
   const singles = localAlbums.filter(a => libKind(a) === 'single');
-  const ar = state.artistArchive;
-  const archive = !ar || ar.name !== name || ar.docs === null
-    ? `<div class="shelf">${cardSkeletons(6)}</div>`
-    : ar.docs.length ? `<div class="shelf">${ar.docs.slice(0, 12).map(albumCard).join('')}</div>`
-    : '<p class="text-sm text-muted">No he encontrado nada de este artista en Archive.org.</p>';
   return `
   <a href="#/library" data-act="back" class="mb-5 inline-flex h-9 items-center gap-1.5 rounded-full pr-3 text-sm font-semibold text-muted hover:text-fg">${icon('chevronDown', 18, 'rotate-90')} Volver</a>
   <div class="flex items-center gap-4">
@@ -3212,19 +3191,8 @@ function viewArtist() {
     </div>
     ` : (lib.ready ? '<p class="mt-5 max-w-xl text-sm text-muted">Todavía no tienes temas suyos en «Mi música». Al subir canciones con su nombre en la etiqueta o en el nombre del archivo, aparecerán aquí solas.</p>' : '')}
   ${albums.length ? `<section class="mt-10">${sectionTitle('Álbumes')}<div class="shelf">${albums.map(localCard).join('')}</div></section>` : ''}
-  ${singles.length ? `<section class="mt-10"><div class="mb-4 flex flex-wrap items-end justify-between gap-3"><h2 class="font-display text-xl font-bold">Sencillos y EPs</h2>${singles.length > 1 ? `<button type="button" data-act="merge-singles" data-name="${esc(name)}" class="shrink-0 text-sm font-semibold text-accent hover:underline">Juntar en una sola colección</button>` : ''}</div><div class="shelf">${singles.map(localCard).join('')}</div></section>` : ''}
-  <section class="mt-10">${sectionTitle('En Archive.org', '#/search/' + encodeURIComponent(name))}<div id="artist-archive">${archive}</div></section>`;
+  ${singles.length ? `<section class="mt-10"><div class="mb-4 flex flex-wrap items-end justify-between gap-3"><h2 class="font-display text-xl font-bold">Sencillos y EPs</h2>${singles.length > 1 ? `<button type="button" data-act="merge-singles" data-name="${esc(name)}" class="shrink-0 text-sm font-semibold text-accent hover:underline">Juntar en una sola colección</button>` : ''}</div><div class="shelf">${singles.map(localCard).join('')}</div></section>` : ''}`;
 }
-async function loadArtistArchive(name) {
-  if (state.artistArchive && state.artistArchive.name === name && state.artistArchive.docs) return;
-  state.artistArchive = { name, docs: null };
-  let docs = [];
-  try { docs = (await apiSearch(name, 1)).docs; } catch { /* sin conexión: se queda vacío */ }
-  if (state.artistName !== name) return;
-  state.artistArchive = { name, docs };
-  if (state.view === 'artist') render();
-}
-
 /* ---- Nombres limpios ---- */
 const SMALL_WORDS = new Set(['de', 'del', 'la', 'las', 'el', 'los', 'y', 'e', 'o', 'u', 'en', 'a', 'al', 'con', 'por', 'para', 'un', 'una', 'the', 'of', 'and', 'in', 'on', 'at', 'to', 'for', 'an', 'or', 'feat', 'ft', 'vs']);
 // «mi cancion favorita» / «MI CANCION FAVORITA» -> «Mi Cancion Favorita». Si ya mezcla mayúsculas y minúsculas, se respeta.
@@ -6140,7 +6108,7 @@ function diagText() {
   if (diag.rate && diag.need && step && step.kind === 'mse') pace = `Llega a ${kb(diag.rate)}; la canción necesita ${kb(diag.need)} → ${diag.rate >= diag.need * 1.3 ? 'va sobrada' : diag.rate >= diag.need ? 'va justa' : 'NO alcanza'}`;
   else if (diag.ratio !== null) pace = `Ritmo de llegada: ×${diag.ratio.toFixed(2)} (por debajo de 1 no alcanza)`;
   return [
-    `Catan Music v70 · ${new Date().toLocaleString()}`,
+    `Catan Music v72 · ${new Date().toLocaleString()}`,
     `Navegador: ${browser} · pantalla ${window.innerWidth}×${window.innerHeight}`,
     `Página: ${location.protocol}//${location.host || '(archivo)'}${embedded ? ' (incrustada)' : ''} · guardado local: ${store.ok ? 'sí' : 'no'}`,
     `Conexión según el navegador: ${c ? [c.effectiveType, c.downlink ? c.downlink + ' Mbps' : '', c.rtt ? c.rtt + ' ms' : '', c.saveData ? 'ahorro de datos' : ''].filter(Boolean).join(' · ') : 'sin dato'}`,
@@ -6308,7 +6276,8 @@ function route(target) {
   } else if (name === 'search') {
     state.view = 'search';
     if (input.value.trim() !== arg) input.value = arg;
-    if (arg !== state.search.q || state.search.error) runSearch(arg); else render();
+    state.search.q = arg;
+    render();
     if (!arg && window.matchMedia('(min-width: 768px)').matches) input.focus();
   } else if (name === 'radio') {
     state.view = 'radio'; render();
@@ -6324,13 +6293,13 @@ function route(target) {
   } else if (name === 'mix' && arg) {
     state.view = 'mix'; state.mixId = arg; render();
   } else if (name === 'artist' && arg) {
-    state.view = 'artist'; state.artistName = arg; render(); loadArtistArchive(arg);
+    state.view = 'artist'; state.artistName = arg; render();
   } else if (name === 'favorites') {
     state.view = 'favorites'; render();
   } else if (name === 'queue') {
     state.view = 'queue'; render();
   } else {
-    state.view = 'home'; render(); loadShelves();
+    state.view = 'home'; render();
   }
   $('#q-clear').classList.toggle('hidden', !input.value);
   $('#q-clear').classList.toggle('grid', !!input.value);
@@ -6521,8 +6490,6 @@ document.addEventListener('click', e => {
       break;
     case 'fav-tab': state.favTab = el.dataset.tab; render(); break;
 
-    case 'load-more': runSearch(state.search.q, state.search.page + 1); break;
-    case 'retry-search': runSearch(state.search.q || $('#q').value); break;
     case 'clear-search': {
       const input = $('#q'); input.value = ''; input.focus();
       input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -6668,6 +6635,6 @@ libLoad().then(async () => {
 });
 })();
 </script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6c825d93d15efc5',t:'MTc5NzcwMTU1OQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6c825d93d15efc5',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6c84bfa6e0e26be',t:'MTc5NzcwMzEyMQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6c84bfa6e0e26be',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
 </body>
 </html>
