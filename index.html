@@ -631,6 +631,7 @@ const state = {
   searches: store.get('searches', []),
   radios: store.get('radios', []),
   sc: store.get('sc', []),
+  playlists: store.get('playlists', []), playlistId: null,
   loadedId: null, wantPlay: false, buffering: false, seeking: false, errors: 0,
   plan: [], attempt: 0, failed: new Set(), resumeAt: 0, savedPos: 0, stallNoted: false, loadToken: 0,
   fetching: false, compat: false, blobFails: 0, adopted: false, noSwap: false, status: null, lastSeekAt: 0,
@@ -1849,6 +1850,111 @@ function toggleFavTrack(t) {
   if (state.view === 'favorites') render();
   refreshHearts();
 }
+/* ---- Playlists propias: colecciones que arma el usuario, con canciones de donde sea (Archive.org, Mi
+   música, radios…). Se guardan completas en localStorage, igual que favoritos y la cola. ---- */
+function savePlaylists() { store.set('playlists', state.playlists); }
+const getPlaylist = id => state.playlists.find(p => p.id === id) || null;
+const playlistTracks = id => { const p = getPlaylist(id); return p ? p.tracks : []; };
+function createPlaylist(name) {
+  const p = { id: uid(), name: (name || '').trim() || 'Mi playlist', createdAt: Date.now(), tracks: [] };
+  state.playlists = [p, ...state.playlists];
+  savePlaylists();
+  return p;
+}
+function deletePlaylist(id) { state.playlists = state.playlists.filter(p => p.id !== id); savePlaylists(); }
+function renamePlaylist(id, name) { const p = getPlaylist(id); if (p) { p.name = (name || '').trim() || p.name; savePlaylists(); } }
+function addTrackToPlaylist(id, t) {
+  const p = getPlaylist(id);
+  if (!p || !t || p.tracks.some(x => x.id === t.id)) return false;
+  p.tracks.push(t); reg.set(t.id, t); savePlaylists();
+  return true;
+}
+function removeTrackFromPlaylist(id, trackId) { const p = getPlaylist(id); if (p) { p.tracks = p.tracks.filter(t => t.id !== trackId); savePlaylists(); } }
+function movePlaylistTrackTo(id, from, to) {
+  const p = getPlaylist(id);
+  if (!p) return;
+  const list = p.tracks;
+  if (from < 0 || from >= list.length || to < 0 || to >= list.length || from === to) return;
+  const [rec] = list.splice(from, 1);
+  list.splice(to, 0, rec);
+  savePlaylists();
+  render();
+}
+// Mezcla canciones de distintos artistas de «Mi música», intercalando (no un artista seguido de sí mismo), y
+// la guarda como una playlist nueva.
+function createMixPlaylist() {
+  const byArtist = new Map();
+  for (const a of lib.albums) for (const r of libTracks(a.id)) {
+    const t = localTrack(r, a), key = normText(t.artist) || 'desconocido';
+    if (!byArtist.has(key)) byArtist.set(key, []);
+    byArtist.get(key).push(t);
+  }
+  if (byArtist.size < 2) { toast('Necesitás canciones de al menos 2 artistas distintos en Mi música para armar un mix.', { type: 'error' }); return; }
+  const groups = Array.from(byArtist.values()).map(list => list.slice().sort(() => Math.random() - 0.5));
+  const mixed = [];
+  for (let any = true; any;) {
+    any = false;
+    for (const g of groups) if (g.length) { mixed.push(g.shift()); any = true; }
+  }
+  const p = createPlaylist(`Mix · ${new Date().toLocaleDateString('es-AR', { day: 'numeric', month: 'short' })}`);
+  p.tracks = mixed;
+  savePlaylists();
+  toast(`Mix creado: ${plural(mixed.length, 'canción', 'canciones')} de ${plural(byArtist.size, 'artista', 'artistas')}.`);
+  go('#/playlist/' + encodeURIComponent(p.id));
+}
+function openPlaylistPicker(t) {
+  if (!t) return;
+  ed = null; rd = { kind: 'playlist-pick', track: t };
+  renderPlaylistPicker();
+}
+function renderPlaylistPicker() {
+  const d = $('#dlg'), t = rd.track;
+  d.innerHTML = `<div class="flex max-h-[88vh] flex-col">
+    <div class="flex items-center justify-between gap-3 border-b border-line px-5 py-4">
+      <h2 class="font-display text-lg font-bold">Añadir a una playlist</h2>
+      <button type="button" data-ed="cancel" class="grid h-9 w-9 place-items-center rounded-full text-muted hover:bg-white/10 hover:text-white" aria-label="Cerrar">${icon('x', 18)}</button>
+    </div>
+    <div class="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+      <p class="truncate text-sm text-muted">«${esc(t.title)}» · ${esc(t.artist)}</p>
+      <div class="mt-3 flex gap-2">
+        <input id="pp-name" class="field flex-1" placeholder="Nombre de una playlist nueva…" autocomplete="off">
+        <button type="button" data-ed="pp-create" class="${DLG_BTN}">Crear</button>
+      </div>
+      ${state.playlists.length ? `<ul class="mt-4 divide-y divide-line">${state.playlists.map(p => { const has = p.tracks.some(x => x.id === t.id); return `<li class="flex items-center justify-between gap-3 py-2">
+        <span class="min-w-0 truncate text-sm font-medium">${esc(p.name)}</span>
+        <button type="button" data-ed="pp-add" data-id="${esc(p.id)}" ${has ? 'disabled' : ''} class="${has ? 'inline-flex h-9 items-center rounded-full bg-white/10 px-4 text-xs font-semibold text-muted' : DLG_BTN}">${has ? 'Ya está' : 'Añadir'}</button>
+      </li>`; }).join('')}</ul>` : '<p class="mt-5 text-sm text-muted">Todavía no tienes playlists. Creá una arriba.</p>'}
+    </div>
+  </div>`;
+  if (!d.open) d.showModal();
+}
+function openCreatePlaylistDialog() {
+  ed = null; rd = { kind: 'create-playlist' };
+  const d = $('#dlg');
+  d.innerHTML = `<div class="p-5">
+    <h2 class="mb-3 font-display text-lg font-bold">Crear playlist</h2>
+    <input id="cp-name" class="field w-full" placeholder="Nombre de la playlist" autocomplete="off">
+    <div class="mt-5 flex justify-end gap-2">
+      <button type="button" data-ed="cancel" class="${DLG_BTN}">Cancelar</button>
+      <button type="button" data-ed="cp-save" class="${DLG_OK}">Crear</button>
+    </div>
+  </div>`;
+  if (!d.open) d.showModal();
+  setTimeout(() => { const el = $('#cp-name'); if (el) el.focus(); }, 50);
+}
+function openRenamePlaylist(p) {
+  ed = null; rd = { kind: 'rename-playlist', id: p.id };
+  const d = $('#dlg');
+  d.innerHTML = `<div class="p-5">
+    <h2 class="mb-3 font-display text-lg font-bold">Renombrar playlist</h2>
+    <input id="rp-name" class="field w-full" value="${esc(p.name)}" autocomplete="off">
+    <div class="mt-5 flex justify-end gap-2">
+      <button type="button" data-ed="cancel" class="${DLG_BTN}">Cancelar</button>
+      <button type="button" data-ed="rp-save" class="${DLG_OK}">Guardar</button>
+    </div>
+  </div>`;
+  if (!d.open) d.showModal();
+}
 function toggleFavAlbum(id) {
   if (isFavAlbum(id)) { state.favAlbums = state.favAlbums.filter(a => a.identifier !== id); toast('Álbum eliminado de tu biblioteca'); }
   else {
@@ -2238,14 +2344,15 @@ function cardSkeletons(n) {
   return Array.from({ length: n }, () => `<div aria-hidden="true"><div class="skeleton aspect-square rounded-xl"></div><div class="skeleton mt-3 h-3.5 w-4/5 rounded"></div><div class="skeleton mt-2 h-3 w-1/2 rounded"></div></div>`).join('');
 }
 
-function trackRow(t, i, list, { thumb = false, removable = false, manage = false, last = -1 } = {}) {
+function trackRow(t, i, list, { thumb = false, removable = false, manage = false, last = -1, playlistId = '' } = {}) {
   reg.set(t.id, t);
   const id = esc(t.id), fav = isFavTrack(t.id), cur = current() && current().id === t.id;
   const who = t.radio ? esc(t.artist) : artistLink(t.artist);
   const sub = thumb && t.album && !manage && normText(t.album) !== normText(t.artist) ? `${who} · ${esc(t.album)}` : who;
-  const sortable = manage || removable;
+  const inPlaylist = list === 'playlist' && playlistId;
+  const sortable = manage || removable || !!inPlaylist;
   return `<li class="track ${cur ? 'is-current' : ''} ${sortable ? 'sortable' : ''} group flex cursor-pointer select-none items-center gap-2 sm:gap-3 rounded-lg px-2 sm:px-3 py-1.5 hover:bg-white/[0.06]"
-      role="button" tabindex="0" data-act="play-track" data-list="${list}" data-i="${i}" data-track-id="${id}" data-album="${esc(t.albumId || '')}" data-lid="${esc(t.lid || '')}" ${cur ? 'aria-current="true"' : ''}>
+      role="button" tabindex="0" data-act="play-track" data-list="${list}" data-i="${i}" data-track-id="${id}" data-album="${esc(inPlaylist ? playlistId : (t.albumId || ''))}" data-lid="${esc(t.lid || '')}" ${cur ? 'aria-current="true"' : ''}>
     ${sortable ? `<span class="grid h-9 w-5 shrink-0 touch-none cursor-grab place-items-center text-muted hover:text-white" data-drag-handle aria-hidden="true">${icon('grip', 16)}</span>` : ''}
     <span class="tnum w-6 shrink-0 text-center text-sm text-muted"><span class="idx">${i + 1}</span><span class="eq" aria-hidden="true"><i></i><i></i><i></i><i></i></span></span>
     ${thumb ? `<img src="${esc(coverOf(t))}" alt="" draggable="false" loading="lazy" fetchpriority="low" class="h-10 w-10 shrink-0 rounded object-cover bg-raised">` : ''}
@@ -2256,9 +2363,11 @@ function trackRow(t, i, list, { thumb = false, removable = false, manage = false
     <span class="flex shrink-0 items-center">
       <button type="button" data-act="fav-track" data-id="${id}" aria-pressed="${fav}" aria-label="${fav ? 'Quitar de favoritos' : 'Añadir a favoritos'}" class="grid w-10 h-10 sm:w-9 sm:h-9 place-items-center rounded-full text-muted hover:text-white hover:bg-white/10 ${fav ? 'is-on' : ''}">${icon(fav ? 'heartFill' : 'heart', 18)}</button>
       ${manage ? iconBtn('local-edit', 'pencil', 'Editar canción', `data-id="${esc(t.albumId)}" data-track="${esc(t.lid)}"`) + iconBtn('local-del-track', 'trash', 'Eliminar canción', `data-id="${esc(t.albumId)}" data-track="${esc(t.lid)}"`) : ''}
-      ${removable || manage ? '' : iconBtn('queue-add', 'queueAdd', 'Añadir a la cola', `data-id="${id}"`)}
+      ${removable || inPlaylist ? '' : iconBtn('playlist-add', 'plus', 'Añadir a una playlist', `data-id="${id}"`)}
+      ${removable || manage || inPlaylist ? '' : iconBtn('queue-add', 'queueAdd', 'Añadir a la cola', `data-id="${id}"`)}
       ${manage || t.radio ? '' : iconBtn(t.formats && t.formats.length > 1 ? 'download-menu' : 'download', downloading.has(t.id) ? 'spinner' : 'download', t.formats && t.formats.length > 1 ? 'Descargar (elegir formato)' : (t.local ? 'Guardar una copia' : 'Descargar ' + (String(t.filename || 'MP3').split('.').pop() || 'MP3').toUpperCase()), `data-id="${id}"`)}
       ${removable ? iconBtn('queue-remove', 'x', 'Quitar de la cola', `data-i="${i}"`) : ''}
+      ${inPlaylist ? iconBtn('playlist-remove', 'x', 'Quitar de la playlist', `data-playlist="${esc(playlistId)}" data-id="${id}"`) : ''}
     </span>
     <span class="tnum hidden w-14 shrink-0 text-right text-sm text-muted sm:block">${t.radio ? 'En vivo' : t.duration ? fmtTime(t.duration) : '–:––'}</span>
   </li>`;
@@ -2292,6 +2401,7 @@ function render() {
   else if (state.view === 'queue') view.innerHTML = viewQueue();
   else if (state.view === 'library') view.innerHTML = viewLibrary();
   else if (state.view === 'local') view.innerHTML = viewLocalAlbum();
+  else if (state.view === 'playlist') view.innerHTML = viewPlaylist();
   else if (state.view === 'artist') view.innerHTML = viewArtist();
   else if (state.view === 'radio') view.innerHTML = viewRadio();
   else if (state.view === 'soundcloud') { view.innerHTML = viewSoundCloud(); scMark(); scRenderResults(); scPreload(); }
@@ -2707,6 +2817,8 @@ function syncLocalRefs() {
   state.favTracks = state.favTracks.filter(exists);
   state.favTracks.forEach(fresh);
   store.set('favTracks', state.favTracks);
+  state.playlists.forEach(p => { p.tracks = p.tracks.filter(exists); p.tracks.forEach(fresh); });
+  savePlaylists();
   saveQueue();
   updateQueueBadge();
   renderNowPlaying();
@@ -4362,6 +4474,8 @@ function syncRadioRefs() {
   state.favTracks = state.favTracks.filter(exists);
   state.favTracks.forEach(fresh);
   store.set('favTracks', state.favTracks);
+  state.playlists.forEach(p => { p.tracks = p.tracks.filter(exists); p.tracks.forEach(fresh); });
+  savePlaylists();
   saveQueue(); updateQueueBadge(); renderNowPlaying();
   const now = current();
   if (now && now.radio && before && now.url !== before && state.loadedId === now.id) reloadCurrent(null, true);   // cambió la dirección de la que suena
@@ -4472,6 +4586,35 @@ function setupLibraryUi() {
       eqSet(b.dataset.p);
       renderEq();
       const sc = d.querySelector('.overflow-y-auto'); if (sc) sc.scrollTop = top;
+      return;
+    }
+    if (what === 'pp-create') {
+      const name = d.querySelector('#pp-name').value.trim();
+      if (!name) { toast('Escribe un nombre para la playlist', { type: 'error' }); return; }
+      const p = createPlaylist(name);
+      addTrackToPlaylist(p.id, rd.track);
+      toast(`Playlist «${p.name}» creada y canción añadida`);
+      d.close();
+      if (state.view === 'library') render();
+      return;
+    }
+    if (what === 'pp-add') {
+      if (addTrackToPlaylist(b.dataset.id, rd.track)) { toast('Añadida a la playlist'); renderPlaylistPicker(); }
+      return;
+    }
+    if (what === 'cp-save') {
+      const name = d.querySelector('#cp-name').value.trim();
+      if (!name) { toast('Escribe un nombre para la playlist', { type: 'error' }); return; }
+      const p = createPlaylist(name);
+      d.close();
+      toast(`Playlist «${p.name}» creada`);
+      go('#/playlist/' + encodeURIComponent(p.id));
+      return;
+    }
+    if (what === 'rp-save') {
+      const name = d.querySelector('#rp-name').value.trim();
+      if (name) { renamePlaylist(rd.id, name); render(); toast('Playlist renombrada'); }
+      d.close();
       return;
     }
     if (what === 'spotify-save') {
@@ -4732,6 +4875,7 @@ function setupLibraryUi() {
         const to = +d.overLi.dataset.i;
         if (d.list === 'local') moveLocalTrackTo(d.albumId, d.startIndex, to);
         else if (d.list === 'queue') moveQueueTrackTo(d.startIndex, to);
+        else if (d.list === 'playlist') movePlaylistTrackTo(d.albumId, d.startIndex, to);
       } else if (d.outside && d.list === 'local') extractTrackToSingle(d.albumId, d.trackId);
     } else {
       $$('.card.drag-over').forEach(x => x.classList.remove('drag-over'));
@@ -4788,21 +4932,27 @@ function viewLibrary() {
     ${uploadButtons()}
     <p class="mt-3 text-xs text-zinc-500">Las canciones se numeran y se nombran solas a partir de sus etiquetas o del nombre del archivo. En ordenador también puedes arrastrar aquí los archivos o la carpeta.</p>`;
   if (!lib.ready) return head + `<div class="cards mt-8">${cardSkeletons(6)}</div>`;
-  if (!lib.albums.length) return head + emptyState('library', 'Todavía no has subido música', 'Sube una carpeta y se creará el álbum con sus canciones en orden, o elige canciones sueltas.');
-  const tabs = [['all', 'Todo'], ['album', 'Álbumes'], ['single', 'Sencillos'], ['artists', 'Artistas']];
+  const tabs = [['all', 'Todo'], ['album', 'Álbumes'], ['single', 'Sencillos'], ['artists', 'Artistas'], ['playlists', 'Playlists']];
   const tab = state.libTab;
+  if (!lib.albums.length && tab !== 'playlists') return head + emptyState('library', 'Todavía no has subido música', 'Sube una carpeta y se creará el álbum con sus canciones en orden, o elige canciones sueltas.');
   const artists = Array.from(knownArtists().values()).sort((x, y) => x.name.localeCompare(y.name, 'es'));
   const albumsByKind = kind => lib.albums.filter(a => libKind(a) === kind);
-  let body;
-  if (tab === 'artists') body = artists.length ? `<div class="cards mt-5">${artists.map(artistCard).join('')}</div>` : '<p class="mt-5 text-sm text-muted">Todavía no hay artistas: aparecen solos en cuanto subes canciones suyas.</p>';
-  else {
+  let body, actions = '';
+  if (tab === 'playlists') {
+    const miniBtn = (act, label) => `<button type="button" data-act="${act}" class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-white/20 px-4 text-xs font-semibold text-muted hover:border-accent hover:text-accent">${label}</button>`;
+    actions = miniBtn('create-playlist', icon('plus', 14) + ' Crear playlist') + (lib.albums.length ? miniBtn('create-mix', icon('shuffle', 14) + ' Crear un mix') : '');
+    body = state.playlists.length ? `<div class="cards mt-5">${state.playlists.map(playlistCard).join('')}</div>` : '<p class="mt-5 text-sm text-muted">Todavía no tienes playlists. Creá una, o armate un mix con canciones de varios artistas de Mi música.</p>';
+  } else if (tab === 'artists') {
+    body = artists.length ? `<div class="cards mt-5">${artists.map(artistCard).join('')}</div>` : '<p class="mt-5 text-sm text-muted">Todavía no hay artistas: aparecen solos en cuanto subes canciones suyas.</p>';
+  } else {
     const list = tab === 'all' ? lib.albums : albumsByKind(tab);
     body = list.length ? `<div class="cards mt-5">${list.map(localCard).join('')}</div>` : `<p class="mt-5 text-sm text-muted">${tab === 'album' ? 'Todavía no tienes álbumes de 2 canciones o más.' : 'Todavía no tienes sencillos sueltos.'}</p>`;
+    const orderable = lib.albums.some(a => libTracks(a.id).length > 1);
+    if (orderable && tab !== 'artists') actions = `<button type="button" data-act="local-order-all" class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-white/20 px-4 text-xs font-semibold text-muted hover:border-accent hover:text-accent">${icon('search', 14)} Ordenar todos los álbumes automáticamente</button>`;
   }
-  const orderable = lib.albums.some(a => libTracks(a.id).length > 1);
   return head + `<div class="mt-6 flex flex-wrap items-center gap-2">
     <div class="flex gap-2 overflow-x-auto pb-1">${tabs.map(([id, label]) => `<button type="button" data-act="lib-tab" data-tab="${id}" aria-pressed="${tab === id}" class="shrink-0 rounded-full px-4 h-9 text-sm font-semibold transition-colors ${tab === id ? 'bg-accent text-ink' : 'border border-line bg-panel text-muted hover:text-white hover:border-white/30'}">${label}</button>`).join('')}</div>
-    ${orderable ? `<button type="button" data-act="local-order-all" class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-white/20 px-4 text-xs font-semibold text-muted hover:border-accent hover:text-accent">${icon('search', 14)} Ordenar todos los álbumes automáticamente</button>` : ''}
+    ${actions}
   </div>
     ${body}`;
 }
@@ -4840,6 +4990,46 @@ function viewLocalAlbum() {
   ${tracks.length
     ? `<ol class="mt-6 -mx-2 sm:mx-0">${tracks.map((t, i) => trackRow(t, i, 'local', { manage: true, last: tracks.length - 1, thumb: tracks.some(x => lib.tcovers.has(x.lid)) })).join('')}</ol>`
     : emptyState('music', 'Este álbum está vacío', 'Añade canciones con el botón de arriba.')}`;
+}
+function playlistCard(p) {
+  const cover = p.tracks.length ? coverOf(p.tracks[0]) : '';
+  return `<a href="#/playlist/${encodeURIComponent(p.id)}" class="group block min-w-0">
+    <div class="grid aspect-square w-full place-items-center overflow-hidden rounded-xl bg-raised ring-1 ring-white/5">
+      ${cover ? `<img src="${esc(cover)}" alt="" loading="lazy" class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105">` : icon('queue', 32, 'text-muted')}
+    </div>
+    <h3 class="mt-2.5 truncate text-sm font-semibold" title="${esc(p.name)}">${esc(p.name)}</h3>
+    <p class="truncate text-xs text-muted">${plural(p.tracks.length, 'canción', 'canciones')}</p>
+  </a>`;
+}
+function viewPlaylist() {
+  const p = getPlaylist(state.playlistId);
+  if (!lib.ready) return '<div class="skeleton h-52 w-52 rounded-xl"></div>';
+  if (!p) return emptyState('library', 'Esa playlist ya no está', 'Puede que la hayas eliminado.', primaryLink('#/library', 'Ir a Mi música'));
+  const tracks = p.tracks;
+  const cover = tracks.length ? coverOf(tracks[0]) : '';
+  const info = [plural(tracks.length, 'canción', 'canciones'), fmtLong(tracks.reduce((s, t) => s + (t.duration || 0), 0))].filter(Boolean);
+  const round = 'grid h-11 w-11 place-items-center rounded-full text-muted hover:bg-white/10 hover:text-white';
+  return `
+  <a href="#/library" data-act="back" class="mb-5 inline-flex h-9 items-center gap-1.5 rounded-full pr-3 text-sm font-semibold text-muted hover:text-white">${icon('chevronDown', 18, 'rotate-90')} Volver</a>
+  <header class="flex flex-col gap-5 sm:flex-row sm:items-end sm:gap-7">
+    <div class="mx-auto grid h-44 w-44 shrink-0 place-items-center overflow-hidden rounded-xl bg-raised shadow-2xl shadow-black/60 sm:mx-0 sm:h-52 sm:w-52">
+      ${cover ? `<img src="${esc(cover)}" alt="Portada de ${esc(p.name)}" class="h-full w-full object-cover">` : icon('queue', 44, 'text-muted')}
+    </div>
+    <div class="min-w-0">
+      <p class="text-xs font-bold uppercase tracking-[0.18em] text-accent">Playlist · Mi música</p>
+      <h1 class="mt-2 break-words font-display text-2xl font-bold leading-tight tracking-tight line-clamp-3 sm:text-4xl">${esc(p.name)}</h1>
+      <p class="mt-2.5 text-sm text-muted">${info.map(esc).join(' · ')}</p>
+    </div>
+  </header>
+  <div class="mt-6 flex flex-wrap items-center gap-2 sm:gap-3">
+    <button type="button" data-act="playlist-play" data-id="${esc(p.id)}" class="grid h-14 w-14 place-items-center rounded-full bg-accent text-ink shadow-lg shadow-accent/20 transition-transform hover:scale-105 active:scale-95" aria-label="Reproducir">${icon('play', 24)}</button>
+    ${pillBtn('playlist-shuffle', icon('shuffle', 16) + '<span>Aleatorio</span>', `data-id="${esc(p.id)}"`)}
+    ${pillBtn('playlist-rename', icon('pencil', 16) + '<span>Renombrar</span>', `data-id="${esc(p.id)}"`)}
+    <button type="button" data-act="playlist-delete" data-id="${esc(p.id)}" aria-label="Eliminar playlist" title="Eliminar playlist" class="${round}">${icon('trash', 20)}</button>
+  </div>
+  ${tracks.length
+    ? `<ol class="mt-6 -mx-2 sm:mx-0">${tracks.map((t, i) => trackRow(t, i, 'playlist', { thumb: true, playlistId: p.id })).join('')}</ol>`
+    : emptyState('music', 'Esta playlist está vacía', 'Añadí canciones con el botón «+» que aparece junto al corazón de cualquier canción.')}`;
 }
 
 /* ============================================================
@@ -5622,7 +5812,7 @@ function diagText() {
   if (diag.rate && diag.need && step && step.kind === 'mse') pace = `Llega a ${kb(diag.rate)}; la canción necesita ${kb(diag.need)} → ${diag.rate >= diag.need * 1.3 ? 'va sobrada' : diag.rate >= diag.need ? 'va justa' : 'NO alcanza'}`;
   else if (diag.ratio !== null) pace = `Ritmo de llegada: ×${diag.ratio.toFixed(2)} (por debajo de 1 no alcanza)`;
   return [
-    `Catan Music v63 · ${new Date().toLocaleString()}`,
+    `Catan Music v64 · ${new Date().toLocaleString()}`,
     `Navegador: ${browser} · pantalla ${window.innerWidth}×${window.innerHeight}`,
     `Página: ${location.protocol}//${location.host || '(archivo)'}${embedded ? ' (incrustada)' : ''} · guardado local: ${store.ok ? 'sí' : 'no'}`,
     `Conexión según el navegador: ${c ? [c.effectiveType, c.downlink ? c.downlink + ' Mbps' : '', c.rtt ? c.rtt + ' ms' : '', c.saveData ? 'ahorro de datos' : ''].filter(Boolean).join(' · ') : 'sin dato'}`,
@@ -5779,6 +5969,8 @@ function route(target) {
     state.view = 'library'; render();
   } else if (name === 'local' && arg) {
     state.view = 'local'; state.localId = arg; render();
+  } else if (name === 'playlist' && arg) {
+    state.view = 'playlist'; state.playlistId = arg; render();
   } else if (name === 'artist' && arg) {
     state.view = 'artist'; state.artistName = arg; render(); loadArtistArchive(arg);
   } else if (name === 'favorites') {
@@ -5791,7 +5983,7 @@ function route(target) {
   $('#q-clear').classList.toggle('hidden', !input.value);
   $('#q-clear').classList.toggle('grid', !!input.value);
   $$('[data-nav]').forEach(a => {
-    const on = a.dataset.nav === state.view || (a.dataset.nav === 'library' && (state.view === 'local' || state.view === 'artist'));
+    const on = a.dataset.nav === state.view || (a.dataset.nav === 'library' && (state.view === 'local' || state.view === 'artist' || state.view === 'playlist'));
     a.classList.toggle('is-active', on);
     if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   });
@@ -5809,7 +6001,7 @@ window.addEventListener('hashchange', () => {
 /* ============================================================
    EVENTOS
    ============================================================ */
-const listFor = name => name === 'album' ? (state.album ? state.album.tracks : []) : name === 'favs' ? state.favTracks : name === 'local' ? localList(state.localId) : name === 'artist' ? artistTracks(state.artistName) : state.queue;
+const listFor = name => name === 'album' ? (state.album ? state.album.tracks : []) : name === 'favs' ? state.favTracks : name === 'local' ? localList(state.localId) : name === 'artist' ? artistTracks(state.artistName) : name === 'playlist' ? playlistTracks(state.playlistId) : state.queue;
 
 document.addEventListener('click', e => {
   if (actx && actx.state === 'suspended' && (eq.on || !viz.parked)) actx.resume().catch(() => {});   // visualizador y ecualizador
@@ -5861,6 +6053,18 @@ document.addEventListener('click', e => {
     case 'lib-tab': state.libTab = el.dataset.tab; render(); break;
     case 'local-order': openOrderPreview(id); break;
     case 'local-order-all': orderAllAlbums(); break;
+    case 'create-playlist': openCreatePlaylistDialog(); break;
+    case 'create-mix': createMixPlaylist(); break;
+    case 'playlist-add': openPlaylistPicker(reg.get(id)); break;
+    case 'playlist-remove': removeTrackFromPlaylist(el.dataset.playlist, el.dataset.id); render(); break;
+    case 'playlist-play': { const p = getPlaylist(id); if (p && p.tracks.length) playList(p.tracks, 0); else if (p) toast('Esta playlist está vacía'); break; }
+    case 'playlist-shuffle': { const p = getPlaylist(id); if (p && p.tracks.length) { state.shuffle = true; store.set('shuffle', true); updateModesUI(); playList(p.tracks, Math.floor(Math.random() * p.tracks.length)); } break; }
+    case 'playlist-rename': { const p = getPlaylist(id); if (p) openRenamePlaylist(p); break; }
+    case 'playlist-delete': {
+      const p = getPlaylist(id);
+      if (p) askConfirm(`¿Eliminar la playlist «${p.name}»? Las canciones no se borran de ningún lado, solo esta lista.`, 'Eliminar').then(ok => { if (ok) { deletePlaylist(id); go('#/library'); toast('Playlist eliminada'); } });
+      break;
+    }
     case 'cover-gallery': openCoverGallery(id); break;
     case 'cover-undo': undoCoverChange(); break;
     case 'artist-photo-gallery': openArtistPhotoGallery(state.artistName); break;
@@ -6105,6 +6309,6 @@ libLoad().then(async () => {
 });
 })();
 </script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6c0a272ab0bab32',t:'MTc5NzYyMjc3Ng=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6c0a272ab0bab32',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
-</body>
+<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6c236137faab64d',t:'MTc5NzYzOTMwOQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6c236137faab64d',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>
